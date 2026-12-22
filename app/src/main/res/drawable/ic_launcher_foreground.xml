@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Sweeping warm gold ink stroke -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:pathData="M26,74 C36,64 46,78 58,66 C68,56 76,66 84,58" />
+    <!-- Precision stylus nib -->
+    <path
+        android:fillColor="#F4F4F6"
+        android:pathData="M74,26 L82,34 L48,68 L34,74 L40,60 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M67,33 L75,41 L71,45 L63,37 Z" />
+    <path
+        android:fillColor="#16171B"
+        android:pathData="M34,74 L41,71 L37,67 Z" />
+</vector>
