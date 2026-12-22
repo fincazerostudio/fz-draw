@@ -7,11 +7,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.Shader
 import com.fincazerostudio.fzdraw.model.ActiveBrushConfig
 import com.fincazerostudio.fzdraw.model.BrushKind
@@ -31,8 +31,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Procedural pressure- and tilt-sensitive brush, smudge, and eraser engine.
- * Designed for 90 Hz stylus input (Lenovo Tab Pen 4,096 pressure levels + tilt/azimuth).
+ * Procedural pressure- and tilt-sensitive brush, smudge, eraser, and layer-mask engine.
+ * Respects active Photoshop-style selections (clipPath) and Layer Mask painting (black hides / white reveals).
  */
 class BrushEngine {
 
@@ -70,7 +70,8 @@ class BrushEngine {
         tool: DrawingTool,
         config: ActiveBrushConfig,
         color: Int,
-        guideMode: DrawingGuideMode
+        guideMode: DrawingGuideMode,
+        selectionClip: Path? = null
     ): Rect {
         hasLastSample = true
         smoothX = sample.x
@@ -100,6 +101,7 @@ class BrushEngine {
                 config = config,
                 color = color,
                 guideMode = guideMode,
+                selectionClip = selectionClip,
                 outDirty = segmentDirty
             )
         }
@@ -115,19 +117,18 @@ class BrushEngine {
         tool: DrawingTool,
         config: ActiveBrushConfig,
         color: Int,
-        guideMode: DrawingGuideMode
+        guideMode: DrawingGuideMode,
+        selectionClip: Path? = null
     ): Rect {
         if (!hasLastSample) {
-            return beginStroke(sample, layer, docWidth, docHeight, tool, config, color, guideMode)
+            return beginStroke(sample, layer, docWidth, docHeight, tool, config, color, guideMode, selectionClip)
         }
 
         val prevX = smoothX
         val prevY = smoothY
         val prevP = smoothPressure
         val prevTilt = smoothTilt
-        val prevOri = smoothOrientation
 
-        // StreamLine exponential smoothing (higher streamline = silkier inking curves)
         val sl = config.effectiveStreamline
         val alphaPos = (1f - sl * 0.78f).coerceIn(0.14f, 1f)
         val alphaPressure = 0.45f
@@ -157,7 +158,6 @@ class BrushEngine {
         for (i in 1..subSteps) {
             val t = i.toFloat() / subSteps
             val inv = 1f - t
-            // Quadratic Bezier interpolation through control point (prevX, prevY)
             val qx = inv * inv * lastMidX + 2f * inv * t * prevX + t * t * midX
             val qy = inv * inv * lastMidY + 2f * inv * t * prevY + t * t * midY
             val segDist = hypot(qx - prevStepX, qy - prevStepY)
@@ -171,7 +171,7 @@ class BrushEngine {
             )
 
             if (d >= stepSpacing) {
-                if (tool == DrawingTool.SMUDGE) {
+                if (tool == DrawingTool.SMUDGE && !layer.isEditingMaskActive) {
                     stampSmudgeWithSymmetry(
                         layer = layer,
                         docWidth = docWidth,
@@ -183,6 +183,7 @@ class BrushEngine {
                         pressure = interpP,
                         config = config,
                         guideMode = guideMode,
+                        selectionClip = selectionClip,
                         outDirty = segmentDirty
                     )
                 } else {
@@ -199,6 +200,7 @@ class BrushEngine {
                         config = config,
                         color = color,
                         guideMode = guideMode,
+                        selectionClip = selectionClip,
                         outDirty = segmentDirty
                     )
                 }
@@ -224,9 +226,6 @@ class BrushEngine {
     fun getCurrentStrokeDirtyRect(): Rect? =
         if (hasDirtyBounds && !strokeDirtyRect.isEmpty) Rect(strokeDirtyRect) else null
 
-    /**
-     * Replays a clean list of samples (used by QuickShape snap & Brush Library stroke previews).
-     */
     fun replayStroke(
         samples: List<StrokeSample>,
         layer: DrawingLayer,
@@ -235,14 +234,15 @@ class BrushEngine {
         tool: DrawingTool,
         config: ActiveBrushConfig,
         color: Int,
-        guideMode: DrawingGuideMode
+        guideMode: DrawingGuideMode,
+        selectionClip: Path? = null
     ): Rect {
         val totalDirty = Rect()
         if (samples.isEmpty()) return totalDirty
         val rawConfig = config.copy(streamlineOverride = 0.05f)
-        totalDirty.union(beginStroke(samples.first(), layer, docWidth, docHeight, tool, rawConfig, color, guideMode))
+        totalDirty.union(beginStroke(samples.first(), layer, docWidth, docHeight, tool, rawConfig, color, guideMode, selectionClip))
         for (i in 1 until samples.size) {
-            val seg = continueStroke(samples[i], layer, docWidth, docHeight, tool, rawConfig, color, guideMode)
+            val seg = continueStroke(samples[i], layer, docWidth, docHeight, tool, rawConfig, color, guideMode, selectionClip)
             if (!seg.isEmpty) {
                 if (totalDirty.isEmpty) totalDirty.set(seg) else totalDirty.union(seg)
             }
@@ -276,6 +276,7 @@ class BrushEngine {
         config: ActiveBrushConfig,
         color: Int,
         guideMode: DrawingGuideMode,
+        selectionClip: Path?,
         outDirty: Rect
     ) {
         val cx = docWidth * 0.5f
@@ -283,21 +284,21 @@ class BrushEngine {
 
         when (guideMode) {
             DrawingGuideMode.NONE, DrawingGuideMode.GRID_2D -> {
-                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, outDirty)
+                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
             }
             DrawingGuideMode.SYMMETRY_VERTICAL -> {
-                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, outDirty)
-                stampSingle(layer, docWidth - x, y, pressure, tilt, -orientation, tool, config, color, outDirty)
+                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
+                stampSingle(layer, docWidth - x, y, pressure, tilt, -orientation, tool, config, color, selectionClip, outDirty)
             }
             DrawingGuideMode.SYMMETRY_HORIZONTAL -> {
-                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, outDirty)
-                stampSingle(layer, x, docHeight - y, pressure, tilt, orientation, tool, config, color, outDirty)
+                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
+                stampSingle(layer, x, docHeight - y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
             }
             DrawingGuideMode.SYMMETRY_QUADRANT -> {
-                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, outDirty)
-                stampSingle(layer, docWidth - x, y, pressure, tilt, -orientation, tool, config, color, outDirty)
-                stampSingle(layer, x, docHeight - y, pressure, tilt, orientation, tool, config, color, outDirty)
-                stampSingle(layer, docWidth - x, docHeight - y, pressure, tilt, -orientation, tool, config, color, outDirty)
+                stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
+                stampSingle(layer, docWidth - x, y, pressure, tilt, -orientation, tool, config, color, selectionClip, outDirty)
+                stampSingle(layer, x, docHeight - y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
+                stampSingle(layer, docWidth - x, docHeight - y, pressure, tilt, -orientation, tool, config, color, selectionClip, outDirty)
             }
             DrawingGuideMode.SYMMETRY_RADIAL -> {
                 val dx = x - cx
@@ -309,7 +310,7 @@ class BrushEngine {
                     val sa = sin(angle)
                     val rx = cx + dx * ca - dy * sa
                     val ry = cy + dx * sa + dy * ca
-                    stampSingle(layer, rx, ry, pressure, tilt, orientation + angle, tool, config, color, outDirty)
+                    stampSingle(layer, rx, ry, pressure, tilt, orientation + angle, tool, config, color, selectionClip, outDirty)
                 }
             }
         }
@@ -325,6 +326,7 @@ class BrushEngine {
         tool: DrawingTool,
         config: ActiveBrushConfig,
         color: Int,
+        selectionClip: Path?,
         outDirty: Rect
     ) {
         val preset = config.preset
@@ -344,7 +346,6 @@ class BrushEngine {
         val pAlpha = minAlphaScale + (1f - minAlphaScale) * curvedP
         val tiltAlpha = 1f - preset.tiltSoftensOpacity * tiltFactor
 
-        // Flow compensation so tightly spaced soft brushes build smoothly instead of instantly clipping to 100%
         val flowBase = when (preset.kind) {
             BrushKind.SOFT_AIRBRUSH -> 0.16f
             BrushKind.WATERCOLOR_WASH -> 0.22f
@@ -355,7 +356,6 @@ class BrushEngine {
         }
         val finalAlpha = (config.opacity * pAlpha * tiltAlpha * flowBase * 255f).toInt().coerceIn(2, 255)
 
-        // Subtle deterministic organic scatter for pencil/watercolor tooth
         stampCounter++
         var drawX = x
         var drawY = y
@@ -397,17 +397,43 @@ class BrushEngine {
         }
         stampMatrix.postTranslate(drawX, drawY)
 
-        if (tool == DrawingTool.ERASER) {
-            stampPaint.colorFilter = null
-            stampPaint.blendMode = BlendMode.DST_OUT
-            stampPaint.alpha = (config.opacity * pAlpha * 255f).toInt().coerceIn(4, 255)
+        // Choose target canvas: Layer Mask (if editing mask) vs Layer Pixels
+        val targetCanvas: Canvas
+        if (layer.isEditingMaskActive && layer.maskCanvas != null) {
+            targetCanvas = layer.maskCanvas!!
+            // Photoshop Mask rule: Black conceals (erases mask alpha), White reveals (restores mask alpha)
+            val lum = (0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)) / 255f
+            val hideOnMask = tool == DrawingTool.ERASER || lum < 0.5f
+            if (hideOnMask) {
+                stampPaint.colorFilter = null
+                stampPaint.blendMode = BlendMode.DST_OUT
+                stampPaint.alpha = finalAlpha
+            } else {
+                stampPaint.colorFilter = BlendModeColorFilter(Color.WHITE, BlendMode.SRC_IN)
+                stampPaint.blendMode = BlendMode.SRC_OVER
+                stampPaint.alpha = finalAlpha
+            }
         } else {
-            stampPaint.colorFilter = BlendModeColorFilter(color or 0xFF000000.toInt(), BlendMode.SRC_IN)
-            stampPaint.blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
-            stampPaint.alpha = finalAlpha
+            targetCanvas = layer.canvas
+            if (tool == DrawingTool.ERASER) {
+                stampPaint.colorFilter = null
+                stampPaint.blendMode = BlendMode.DST_OUT
+                stampPaint.alpha = (config.opacity * pAlpha * 255f).toInt().coerceIn(4, 255)
+            } else {
+                stampPaint.colorFilter = BlendModeColorFilter(color or 0xFF000000.toInt(), BlendMode.SRC_IN)
+                stampPaint.blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
+                stampPaint.alpha = finalAlpha
+            }
         }
 
-        layer.canvas.drawBitmap(stamp, stampMatrix, stampPaint)
+        if (selectionClip != null && !selectionClip.isEmpty) {
+            val sc = targetCanvas.save()
+            targetCanvas.clipPath(selectionClip)
+            targetCanvas.drawBitmap(stamp, stampMatrix, stampPaint)
+            targetCanvas.restoreToCount(sc)
+        } else {
+            targetCanvas.drawBitmap(stamp, stampMatrix, stampPaint)
+        }
 
         val maxR = ceil(radius * max(scaleXFactor, scaleYFactor) + 3f).toInt()
         val rect = Rect(
@@ -430,11 +456,12 @@ class BrushEngine {
         pressure: Float,
         config: ActiveBrushConfig,
         guideMode: DrawingGuideMode,
+        selectionClip: Path?,
         outDirty: Rect
     ) {
-        stampSmudgeSingle(layer, fromX, fromY, toX, toY, pressure, config, outDirty)
+        stampSmudgeSingle(layer, fromX, fromY, toX, toY, pressure, config, selectionClip, outDirty)
         if (guideMode == DrawingGuideMode.SYMMETRY_VERTICAL) {
-            stampSmudgeSingle(layer, docWidth - fromX, fromY, docWidth - toX, toY, pressure, config, outDirty)
+            stampSmudgeSingle(layer, docWidth - fromX, fromY, docWidth - toX, toY, pressure, config, selectionClip, outDirty)
         }
     }
 
@@ -446,6 +473,7 @@ class BrushEngine {
         toY: Float,
         pressure: Float,
         config: ActiveBrushConfig,
+        selectionClip: Path?,
         outDirty: Rect
     ) {
         val radius = max(6f, (config.size * 0.5f) * (0.45f + 0.55f * pressure))
@@ -469,7 +497,6 @@ class BrushEngine {
         val dstRect = Rect(0, 0, diameter, diameter)
         bufCanvas.drawBitmap(layer.bitmap, srcRect, dstRect, null)
 
-        // Apply soft circular mask so smudged sample blends seamlessly
         smudgeMaskPaint.shader = RadialGradient(
             diameter * 0.5f,
             diameter * 0.5f,
@@ -483,7 +510,15 @@ class BrushEngine {
         stampPaint.colorFilter = null
         stampPaint.blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
         stampPaint.alpha = (config.opacity * (0.35f + 0.55f * pressure) * 255f).toInt().coerceIn(20, 235)
-        layer.canvas.drawBitmap(buf, toX - half, toY - half, stampPaint)
+
+        if (selectionClip != null && !selectionClip.isEmpty) {
+            val sc = layer.canvas.save()
+            layer.canvas.clipPath(selectionClip)
+            layer.canvas.drawBitmap(buf, toX - half, toY - half, stampPaint)
+            layer.canvas.restoreToCount(sc)
+        } else {
+            layer.canvas.drawBitmap(buf, toX - half, toY - half, stampPaint)
+        }
 
         val rect = Rect(
             floor(toX - half - 2).toInt(),
@@ -523,13 +558,8 @@ class BrushEngine {
                 val r = sqrt(dx * dx + dy * dy)
 
                 val alphaF: Float = when (kind) {
-                    BrushKind.STUDIO_INK, BrushKind.TECHNICAL_PEN -> {
-                        // Ultra-crisp anti-aliased circle
-                        ((1f - r) * 14f).coerceIn(0f, 1f)
-                    }
-                    BrushKind.SOFT_AIRBRUSH -> {
-                        if (r >= 1f) 0f else exp(-3.8f * r * r) * (1f - r * r).coerceIn(0f, 1f)
-                    }
+                    BrushKind.STUDIO_INK, BrushKind.TECHNICAL_PEN -> ((1f - r) * 14f).coerceIn(0f, 1f)
+                    BrushKind.SOFT_AIRBRUSH -> if (r >= 1f) 0f else exp(-3.8f * r * r) * (1f - r * r).coerceIn(0f, 1f)
                     BrushKind.PENCIL_6B -> {
                         if (r >= 1f) 0f else {
                             val edge = (1f - r.pow(2.2f)).coerceIn(0f, 1f)
@@ -557,9 +587,7 @@ class BrushEngine {
                             (wetRim * mottle).coerceIn(0f, 1f)
                         }
                     }
-                    BrushKind.CALLIGRAPHY_NIB -> {
-                        ((1f - r) * 12f).coerceIn(0f, 1f)
-                    }
+                    BrushKind.CALLIGRAPHY_NIB -> ((1f - r) * 12f).coerceIn(0f, 1f)
                     BrushKind.CHISEL_MARKER -> {
                         val boxDist = max(kotlin.math.abs(dx), kotlin.math.abs(dy))
                         val cornerSoft = ((1f - boxDist) * 10f).coerceIn(0f, 1f)
@@ -601,9 +629,6 @@ class BrushEngine {
         return nx0 + (nx1 - nx0) * v
     }
 
-    /**
-     * Renders a crisp pressure-tapered S-curve stroke preview for the Brush Library UI.
-     */
     fun renderBrushPreview(preset: BrushPreset, width: Int, height: Int, color: Int): Bitmap {
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val layer = DrawingLayer(com.fincazerostudio.fzdraw.model.LayerState(name = "preview"), bmp)
@@ -622,7 +647,6 @@ class BrushEngine {
             val t = i.toFloat() / steps
             val x = padX + (width - padX * 2f) * t
             val y = height * 0.5f + sin(t * PI * 2.0).toFloat() * (height * 0.24f)
-            // Taper pressure gently from 0.12 -> 1.0 -> 0.12
             val pressure = (0.12f + 0.88f * sin(t * PI).toFloat()).coerceIn(0.1f, 1f)
             StrokeSample(x, y, pressure, 0f, 0f, i.toLong())
         }

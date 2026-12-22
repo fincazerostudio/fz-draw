@@ -1,12 +1,5 @@
 package com.fincazerostudio.fzdraw.model
 
-enum class DrawingTool {
-    BRUSH,
-    SMUDGE,
-    ERASER,
-    EYEDROPPER
-}
-
 enum class BrushKind {
     PENCIL_6B,
     STUDIO_INK,

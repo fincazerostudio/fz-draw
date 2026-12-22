@@ -117,22 +117,26 @@ fun ActionsPopover(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
-        SectionHeader("Export Locally (Pictures/FZ Draw)")
+        SectionHeader("Export Locally")
         Spacer(modifier = Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ActionTile("PNG", Icons.Rounded.Image, Modifier.weight(1f)) {
-                viewModel.exportArtwork(asPng = true, transparentBg = false)
+                viewModel.exportImage(com.fincazerostudio.fzdraw.engine.ExportImageFormat.PNG)
                 viewModel.dismissPopover()
             }
-            ActionTile("PNG Alpha", Icons.Rounded.Image, Modifier.weight(1f)) {
-                viewModel.exportArtwork(asPng = true, transparentBg = true)
+            ActionTile("PNG α", Icons.Rounded.Image, Modifier.weight(1f)) {
+                viewModel.exportImage(com.fincazerostudio.fzdraw.engine.ExportImageFormat.PNG_TRANSPARENT)
                 viewModel.dismissPopover()
             }
             ActionTile("JPG", Icons.Rounded.Image, Modifier.weight(1f)) {
-                viewModel.exportArtwork(asPng = false, transparentBg = false)
+                viewModel.exportImage(com.fincazerostudio.fzdraw.engine.ExportImageFormat.JPG)
+                viewModel.dismissPopover()
+            }
+            ActionTile(".PSD", Icons.Rounded.Image, Modifier.weight(1f)) {
+                viewModel.exportPsd()
                 viewModel.dismissPopover()
             }
         }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import com.fincazerostudio.fzdraw.model.ColorPalette
@@ -12,6 +13,7 @@ import com.fincazerostudio.fzdraw.model.DefaultPalettes
 import com.fincazerostudio.fzdraw.model.Handedness
 import com.fincazerostudio.fzdraw.model.LayerBlendMode
 import com.fincazerostudio.fzdraw.model.LayerState
+import com.fincazerostudio.fzdraw.model.LayerStyle
 import com.fincazerostudio.fzdraw.model.ProjectSummary
 import com.fincazerostudio.fzdraw.model.StudioPreferences
 import kotlinx.coroutines.Dispatchers
@@ -27,9 +29,16 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 
+enum class ExportImageFormat(val label: String, val ext: String, val mime: String) {
+    PNG("PNG", "png", "image/png"),
+    PNG_TRANSPARENT("Transparent PNG", "png", "image/png"),
+    JPG("JPG", "jpg", "image/jpeg"),
+    WEBP("WebP", "webp", "image/webp")
+}
+
 /**
- * 100% local, offline-only project storage & MediaStore gallery exporter.
- * Zero network calls, zero cloud dependencies, zero storage permissions required on Android 10+.
+ * 100% local, offline-only project storage, MediaStore exporter (PNG/JPG/WebP/PSD),
+ * and zero-permission Android document/photo importer.
  */
 class ProjectStorage(private val context: Context) {
 
@@ -64,7 +73,6 @@ class ProjectStorage(private val context: Context) {
                     )
                 )
             } catch (_: Exception) {
-                // Skip corrupted folder gracefully
             }
         }
         summaries.sortedByDescending { it.updatedAt }
@@ -74,7 +82,6 @@ class ProjectStorage(private val context: Context) {
         val dir = File(projectsRoot, doc.id).apply { mkdirs() }
         val now = System.currentTimeMillis()
 
-        // Snapshot layer metadata and bitmaps safely
         val layersArray = JSONArray()
         val activeLayerIds = HashSet<String>()
         for (layer in doc.layers) {
@@ -90,23 +97,39 @@ class ProjectStorage(private val context: Context) {
                     put("alphaLock", st.alphaLock)
                     put("clippingMask", st.clippingMask)
                     put("locked", st.locked)
+                    put("hasMask", st.hasMask && layer.maskBitmap != null)
+                    put("maskEnabled", st.maskEnabled)
+                    put("style", serializeStyle(st.style))
                 }
             )
+
             val layerFile = File(dir, "layer_${st.id}.png")
             val tempFile = File(dir, "layer_${st.id}.png.tmp")
             FileOutputStream(tempFile).use { out ->
                 layer.bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
             tempFile.renameTo(layerFile)
+
+            val maskFile = File(dir, "mask_${st.id}.png")
+            val maskBmp = layer.maskBitmap
+            if (st.hasMask && maskBmp != null && !maskBmp.isRecycled) {
+                val mTmp = File(dir, "mask_${st.id}.png.tmp")
+                FileOutputStream(mTmp).use { out ->
+                    maskBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                mTmp.renameTo(maskFile)
+            } else if (maskFile.exists()) {
+                maskFile.delete()
+            }
         }
 
-        // Remove orphaned layer PNGs from deleted layers
-        dir.listFiles { f -> f.name.startsWith("layer_") && f.name.endsWith(".png") }?.forEach { file ->
-            val lid = file.name.removePrefix("layer_").removeSuffix(".png")
-            if (lid !in activeLayerIds) file.delete()
-        }
+        // Clean up deleted layer files
+        dir.listFiles { f -> (f.name.startsWith("layer_") || f.name.startsWith("mask_")) && f.name.endsWith(".png") }
+            ?.forEach { file ->
+                val lid = file.name.removePrefix("layer_").removePrefix("mask_").removeSuffix(".png")
+                if (lid !in activeLayerIds) file.delete()
+            }
 
-        // Render gallery thumbnail
         val thumbFile = File(dir, "thumbnail.jpg")
         val maxThumbDim = 560f
         val scale = min(maxThumbDim / doc.width, maxThumbDim / doc.height).coerceAtMost(1f)
@@ -167,32 +190,34 @@ class ProjectStorage(private val context: Context) {
 
         for (i in 0 until layersJson.length()) {
             val lObj = layersJson.getJSONObject(i)
+            val hasMask = lObj.optBoolean("hasMask", false)
+            val id = lObj.optString("id", UUID.randomUUID().toString())
+            val maskFile = File(dir, "mask_$id.png")
+            val decodedMask = if (hasMask && maskFile.exists()) {
+                decodeFittedBitmap(maskFile.absolutePath, width, height, opts)
+            } else null
+
             val state = LayerState(
-                id = lObj.optString("id", UUID.randomUUID().toString()),
+                id = id,
                 name = lObj.optString("name", "Layer ${i + 1}"),
                 visible = lObj.optBoolean("visible", true),
                 opacity = lObj.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
                 blendMode = LayerBlendMode.fromName(lObj.optString("blendMode", "NORMAL")),
                 alphaLock = lObj.optBoolean("alphaLock", false),
                 clippingMask = lObj.optBoolean("clippingMask", false),
-                locked = lObj.optBoolean("locked", false)
+                locked = lObj.optBoolean("locked", false),
+                hasMask = decodedMask != null,
+                maskEnabled = lObj.optBoolean("maskEnabled", true),
+                editingMask = false,
+                style = parseStyle(lObj.optJSONObject("style"))
             )
-            val layerFile = File(dir, "layer_${state.id}.png")
-            val decoded = if (layerFile.exists()) {
-                BitmapFactory.decodeFile(layerFile.absolutePath, opts)
-            } else null
-
-            val bmp = when {
-                decoded == null -> Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                decoded.width != width || decoded.height != height -> {
-                    val scaled = Bitmap.createScaledBitmap(decoded, width, height, true)
-                    decoded.recycle()
-                    scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
-                }
-                !decoded.isMutable -> decoded.copy(Bitmap.Config.ARGB_8888, true).also { decoded.recycle() }
-                else -> decoded
+            val layerFile = File(dir, "layer_$id.png")
+            val bmp = if (layerFile.exists()) {
+                decodeFittedBitmap(layerFile.absolutePath, width, height, opts)
+            } else {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             }
-            loadedLayers.add(DrawingLayer(state, bmp))
+            loadedLayers.add(DrawingLayer(state, bmp, decodedMask))
         }
 
         CanvasDocument(
@@ -206,6 +231,40 @@ class ProjectStorage(private val context: Context) {
         )
     }
 
+    suspend fun decodeBitmapFromUri(uri: Uri, maxDim: Int = 3072): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, boundsOpts)
+            }
+            var sampleSize = 1
+            while (boundsOpts.outWidth / sampleSize > maxDim || boundsOpts.outHeight / sampleSize > maxDim) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inMutable = true
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun importPsdFromUri(uri: Uri, title: String = "Imported PSD"): Result<CanvasDocument> =
+        withContext(Dispatchers.IO) {
+            try {
+                val stream = context.contentResolver.openInputStream(uri)
+                    ?: return@withContext Result.failure(IllegalStateException("Cannot open file"))
+                stream.use { Result.success(PsdCodec.readPsd(it, fallbackTitle = title)) }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun duplicateProject(projectId: String): ProjectSummary? = withContext(Dispatchers.IO) {
         val srcDir = File(projectsRoot, projectId)
         val manifestFile = File(srcDir, "manifest.json")
@@ -214,9 +273,7 @@ class ProjectStorage(private val context: Context) {
         val newId = UUID.randomUUID().toString()
         val dstDir = File(projectsRoot, newId).apply { mkdirs() }
         srcDir.listFiles()?.forEach { file ->
-            if (file.isFile) {
-                file.copyTo(File(dstDir, file.name), overwrite = true)
-            }
+            if (file.isFile) file.copyTo(File(dstDir, file.name), overwrite = true)
         }
         val json = JSONObject(manifestFile.readText())
         val newTitle = "${json.optString("title", "Artwork")} Copy"
@@ -251,24 +308,21 @@ class ProjectStorage(private val context: Context) {
         File(projectsRoot, projectId).deleteRecursively()
     }
 
-    suspend fun exportToDeviceGallery(
+    suspend fun exportImageToGallery(
         doc: CanvasDocument,
-        asPng: Boolean,
-        transparentBg: Boolean
+        format: ExportImageFormat
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val safeTitle = doc.title.replace(Regex("[^A-Za-z0-9_\\- ]"), "").trim().ifEmpty { "FZDraw" }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val ext = if (asPng) "png" else "jpg"
-            val mime = if (asPng) "image/png" else "image/jpeg"
-            val displayName = "${safeTitle}_$stamp.$ext"
+            val displayName = "${safeTitle}_$stamp.${format.ext}"
 
-            val includeBg = if (asPng && transparentBg) false else doc.backgroundVisible
+            val includeBg = if (format == ExportImageFormat.PNG_TRANSPARENT) false else doc.backgroundVisible
             val exportBmp = doc.exportFlattenedBitmap(includeBackground = includeBg)
 
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, mime)
+                put(MediaStore.Images.Media.MIME_TYPE, format.mime)
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FZ Draw")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
@@ -278,16 +332,50 @@ class ProjectStorage(private val context: Context) {
                 ?: return@withContext Result.failure(IllegalStateException("Unable to create MediaStore entry"))
 
             resolver.openOutputStream(uri)?.use { out ->
-                val format = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                val quality = if (asPng) 100 else 95
-                exportBmp.compress(format, quality, out)
+                @Suppress("DEPRECATION")
+                val compressFmt = when (format) {
+                    ExportImageFormat.PNG, ExportImageFormat.PNG_TRANSPARENT -> Bitmap.CompressFormat.PNG
+                    ExportImageFormat.JPG -> Bitmap.CompressFormat.JPEG
+                    ExportImageFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY
+                }
+                val quality = if (format == ExportImageFormat.PNG || format == ExportImageFormat.PNG_TRANSPARENT) 100 else 94
+                exportBmp.compress(compressFmt, quality, out)
             }
             exportBmp.recycle()
 
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
+            Result.success(displayName)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
+    suspend fun exportPsdToDownloads(doc: CanvasDocument): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val safeTitle = doc.title.replace(Regex("[^A-Za-z0-9_\\- ]"), "").trim().ifEmpty { "FZDraw" }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val displayName = "${safeTitle}_$stamp.psd"
+
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, "image/vnd.adobe.photoshop")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/FZ Draw")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return@withContext Result.failure(IllegalStateException("Unable to create PSD file in Downloads"))
+
+            resolver.openOutputStream(uri)?.use { out ->
+                PsdCodec.writePsd(doc, out)
+            }
+
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
             Result.success(displayName)
         } catch (e: Exception) {
             Result.failure(e)
@@ -341,9 +429,7 @@ class ProjectStorage(private val context: Context) {
                 val obj = arr.getJSONObject(i)
                 val colorsJson = obj.optJSONArray("colors") ?: JSONArray()
                 val colors = mutableListOf<Int>()
-                for (c in 0 until colorsJson.length()) {
-                    colors.add(colorsJson.getInt(c))
-                }
+                for (c in 0 until colorsJson.length()) colors.add(colorsJson.getInt(c))
                 list.add(
                     ColorPalette(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -364,16 +450,63 @@ class ProjectStorage(private val context: Context) {
             for (p in palettes) {
                 val colorsArr = JSONArray()
                 p.colors.forEach { colorsArr.put(it) }
-                arr.put(
-                    JSONObject().apply {
-                        put("id", p.id)
-                        put("name", p.name)
-                        put("colors", colorsArr)
-                    }
-                )
+                arr.put(JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("colors", colorsArr)
+                })
             }
             palettesFile.writeText(arr.toString(2))
         } catch (_: Exception) {
         }
+    }
+
+    private fun decodeFittedBitmap(path: String, w: Int, h: Int, opts: BitmapFactory.Options): Bitmap {
+        val decoded = BitmapFactory.decodeFile(path, opts)
+        return when {
+            decoded == null -> Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            decoded.width != w || decoded.height != h -> {
+                val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
+                decoded.recycle()
+                scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+            }
+            !decoded.isMutable -> decoded.copy(Bitmap.Config.ARGB_8888, true).also { decoded.recycle() }
+            else -> decoded
+        }
+    }
+
+    private fun serializeStyle(s: LayerStyle): JSONObject = JSONObject().apply {
+        put("dropShadowEnabled", s.dropShadowEnabled)
+        put("dropShadowColor", s.dropShadowColor)
+        put("dropShadowOpacity", s.dropShadowOpacity.toDouble())
+        put("dropShadowBlur", s.dropShadowBlur.toDouble())
+        put("dropShadowOffsetX", s.dropShadowOffsetX.toDouble())
+        put("dropShadowOffsetY", s.dropShadowOffsetY.toDouble())
+        put("strokeEnabled", s.strokeEnabled)
+        put("strokeColor", s.strokeColor)
+        put("strokeWidth", s.strokeWidth.toDouble())
+        put("outerGlowEnabled", s.outerGlowEnabled)
+        put("outerGlowColor", s.outerGlowColor)
+        put("outerGlowRadius", s.outerGlowRadius.toDouble())
+        put("outerGlowOpacity", s.outerGlowOpacity.toDouble())
+    }
+
+    private fun parseStyle(j: JSONObject?): LayerStyle {
+        if (j == null) return LayerStyle()
+        return LayerStyle(
+            dropShadowEnabled = j.optBoolean("dropShadowEnabled", false),
+            dropShadowColor = j.optInt("dropShadowColor", Color.BLACK),
+            dropShadowOpacity = j.optDouble("dropShadowOpacity", 0.55).toFloat(),
+            dropShadowBlur = j.optDouble("dropShadowBlur", 18.0).toFloat(),
+            dropShadowOffsetX = j.optDouble("dropShadowOffsetX", 10.0).toFloat(),
+            dropShadowOffsetY = j.optDouble("dropShadowOffsetY", 14.0).toFloat(),
+            strokeEnabled = j.optBoolean("strokeEnabled", false),
+            strokeColor = j.optInt("strokeColor", Color.WHITE),
+            strokeWidth = j.optDouble("strokeWidth", 8.0).toFloat(),
+            outerGlowEnabled = j.optBoolean("outerGlowEnabled", false),
+            outerGlowColor = j.optInt("outerGlowColor", 0xFF38BDF8.toInt()),
+            outerGlowRadius = j.optDouble("outerGlowRadius", 22.0).toFloat(),
+            outerGlowOpacity = j.optDouble("outerGlowOpacity", 0.75).toFloat()
+        )
     }
 }

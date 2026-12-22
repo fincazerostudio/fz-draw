@@ -4,22 +4,30 @@ import android.graphics.BlendMode
 import android.graphics.Color
 import java.util.UUID
 
-enum class LayerBlendMode(val label: String, val androidBlendMode: BlendMode) {
-    NORMAL("Normal", BlendMode.SRC_OVER),
-    MULTIPLY("Multiply", BlendMode.MULTIPLY),
-    SCREEN("Screen", BlendMode.SCREEN),
-    OVERLAY("Overlay", BlendMode.OVERLAY),
-    SOFT_LIGHT("Soft Light", BlendMode.SOFT_LIGHT),
-    DARKEN("Darken", BlendMode.DARKEN),
-    LIGHTEN("Lighten", BlendMode.LIGHTEN),
-    ADD("Add", BlendMode.PLUS),
-    COLOR_BURN("Color Burn", BlendMode.COLOR_BURN),
-    COLOR_DODGE("Color Dodge", BlendMode.COLOR_DODGE),
-    DIFFERENCE("Difference", BlendMode.DIFFERENCE);
+enum class LayerBlendMode(val label: String, val psdKey: String, val androidBlendMode: BlendMode) {
+    NORMAL("Normal", "norm", BlendMode.SRC_OVER),
+    MULTIPLY("Multiply", "mul ", BlendMode.MULTIPLY),
+    SCREEN("Screen", "scrn", BlendMode.SCREEN),
+    OVERLAY("Overlay", "over", BlendMode.OVERLAY),
+    SOFT_LIGHT("Soft Light", "sLit", BlendMode.SOFT_LIGHT),
+    HARD_LIGHT("Hard Light", "hLit", BlendMode.HARD_LIGHT),
+    DARKEN("Darken", "dark", BlendMode.DARKEN),
+    LIGHTEN("Lighten", "lite", BlendMode.LIGHTEN),
+    ADD("Linear Dodge (Add)", "lddg", BlendMode.PLUS),
+    COLOR_BURN("Color Burn", "idiv", BlendMode.COLOR_BURN),
+    COLOR_DODGE("Color Dodge", "div ", BlendMode.COLOR_DODGE),
+    DIFFERENCE("Difference", "diff", BlendMode.DIFFERENCE),
+    EXCLUSION("Exclusion", "smud", BlendMode.EXCLUSION),
+    HUE("Hue", "hue ", BlendMode.HUE),
+    COLOR("Color", "colr", BlendMode.COLOR),
+    LUMINOSITY("Luminosity", "lum ", BlendMode.LUMINOSITY);
 
     companion object {
         fun fromName(name: String): LayerBlendMode =
             entries.firstOrNull { it.name == name } ?: NORMAL
+
+        fun fromPsdKey(key: String): LayerBlendMode =
+            entries.firstOrNull { it.psdKey == key } ?: NORMAL
     }
 }
 
@@ -31,7 +39,11 @@ data class LayerState(
     val blendMode: LayerBlendMode = LayerBlendMode.NORMAL,
     val alphaLock: Boolean = false,
     val clippingMask: Boolean = false,
-    val locked: Boolean = false
+    val locked: Boolean = false,
+    val hasMask: Boolean = false,
+    val maskEnabled: Boolean = true,
+    val editingMask: Boolean = false,
+    val style: LayerStyle = LayerStyle()
 )
 
 data class CanvasPreset(
@@ -46,8 +58,8 @@ object CanvasPresets {
         CanvasPreset("Idea Tab Screen", "2560 × 1600 · Native 2.5K", 2560, 1600),
         CanvasPreset("Square Studio", "2048 × 2048 · Social & Icons", 2048, 2048),
         CanvasPreset("Portrait 2.5K", "1600 × 2560 · Character Art", 1600, 2560),
-        CanvasPreset("HD Sketch", "1920 × 1200 · Fast & Light", 1920, 1200),
-        CanvasPreset("Comic Page", "2100 × 2970 · A4 Ratio", 2100, 2970),
+        CanvasPreset("HD Photo", "1920 × 1200 · Fast & Light", 1920, 1200),
+        CanvasPreset("Print Poster", "2100 × 2970 · A4 Ratio", 2100, 2970),
         CanvasPreset("4K Widescreen", "3840 × 2160 · Ultra Detail", 3840, 2160)
     )
 }

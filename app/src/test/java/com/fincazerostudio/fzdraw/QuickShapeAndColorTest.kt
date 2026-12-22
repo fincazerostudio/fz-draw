@@ -1,10 +1,13 @@
 package com.fincazerostudio.fzdraw
 
 import com.fincazerostudio.fzdraw.engine.DetectedShape
+import com.fincazerostudio.fzdraw.engine.PsdCodec
 import com.fincazerostudio.fzdraw.engine.QuickShapeDetector
 import com.fincazerostudio.fzdraw.engine.StrokeSample
 import com.fincazerostudio.fzdraw.model.BuiltInBrushes
 import com.fincazerostudio.fzdraw.model.ColorUtils
+import com.fincazerostudio.fzdraw.model.LayerBlendMode
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -75,6 +78,25 @@ class QuickShapeAndColorTest {
             assertNotNull(preset.id)
             assertTrue(preset.defaultSize in preset.minSize..preset.maxSize)
             assertTrue(preset.spacing > 0f)
+        }
+    }
+
+    @Test
+    fun psdPackBitsRoundTripAndBlendKeys() {
+        val sample = ByteArray(256) { i ->
+            when {
+                i in 10..60 -> 0x7F.toByte()
+                i in 100..220 -> 0x00.toByte()
+                else -> (i * 37).toByte()
+            }
+        }
+        val encoded = PsdCodec.packBitsEncode(sample)
+        assertTrue("PackBits should compress repeated runs", encoded.size < sample.size)
+        val decoded = PsdCodec.packBitsDecode(encoded, sample.size)
+        assertArrayEquals(sample, decoded)
+
+        LayerBlendMode.entries.forEach { mode ->
+            assertEquals(mode, LayerBlendMode.fromPsdKey(mode.psdKey))
         }
     }
 }

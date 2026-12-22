@@ -1,6 +1,8 @@
 package com.fincazerostudio.fzdraw.ui.gallery
 
 import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +32,8 @@ import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
@@ -39,6 +43,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -71,6 +76,13 @@ fun GalleryScreen(viewModel: StudioViewModel) {
     var showNewCanvasDialog by remember { mutableStateOf(false) }
     var renamingProject by remember { mutableStateOf<ProjectSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
+
+    val openPhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.openPhotoAsNewDocument(uri)
+    }
+    val openPsdLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importPsdDocument(uri)
+    }
 
     Column(
         modifier = Modifier
@@ -119,7 +131,7 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "100% Offline · Zero Ads · Zero Tracking",
+                            text = "Offline Photo & Drawing Studio · PSD · Masks · 0 Permissions",
                             color = FzColors.TextSecondary,
                             fontSize = 12.sp
                         )
@@ -127,32 +139,53 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                 }
             }
 
-            Button(
-                onClick = { showNewCanvasDialog = true },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = FzColors.AccentSky,
-                    contentColor = Color(0xFF0A141A)
-                ),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("New Canvas", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = { openPhotoLauncher.launch(arrayOf("image/*")) },
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
+                ) {
+                    Icon(Icons.Rounded.Image, contentDescription = null, tint = FzColors.TextPrimary, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Open Photo", color = FzColors.TextPrimary, fontSize = 13.sp)
+                }
+
+                OutlinedButton(
+                    onClick = { openPsdLauncher.launch(arrayOf("*/*")) },
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = FzColors.AccentAmber, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Open .PSD", color = FzColors.TextPrimary, fontSize = 13.sp)
+                }
+
+                Button(
+                    onClick = { showNewCanvasDialog = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FzColors.AccentSky,
+                        contentColor = Color(0xFF0A141A)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 11.dp)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("New Canvas", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
             }
         }
 
         Spacer(modifier = Modifier.height(22.dp))
 
         if (viewModel.projects.isEmpty()) {
-            // Welcoming first-run studio card tailored to the Lenovo Idea Tab 2.5K display
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     modifier = Modifier
-                        .width(440.dp)
+                        .width(480.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(FzColors.PanelSurface)
                         .border(1.dp, FzColors.PanelBorder, RoundedCornerShape(22.dp))
@@ -175,23 +208,21 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "Your Studio is Ready",
+                        text = "Desktop-Class Studio for Your Tablet",
                         color = FzColors.TextPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Built for 4,096-level stylus pressure, pen tilt shading, true palm rejection, and 90 Hz drawing — saved 100% locally on your tablet.",
+                        text = "Layers, non-destructive Layer Masks, fx styles, Marquee/Lasso/Magic Wand selections, live HSL/Levels/Blur filters, Type, Shapes, Gradients, 90 Hz stylus pressure & tilt, and layered .PSD import/export — 100% offline with zero tracking.",
                         color = FzColors.TextSecondary,
                         fontSize = 13.sp,
                         lineHeight = 19.sp
                     )
-                    Spacer(modifier = Modifier.height(22.dp))
+                    Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = {
-                            viewModel.createNewProject("Sketch 1", 2560, 1600)
-                        },
+                        onClick = { viewModel.createNewProject("Untitled 1", 2560, 1600) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = FzColors.AccentSky,
                             contentColor = Color(0xFF0A141A)
@@ -200,14 +231,30 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            "Start 2.5K Canvas (2560 × 1600)",
+                            "New 2.5K Canvas (2560 × 1600)",
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
                     }
                     Spacer(modifier = Modifier.height(10.dp))
-                    TextButton(onClick = { showNewCanvasDialog = true }) {
-                        Text("Choose Custom Canvas Size", color = FzColors.TextSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { openPhotoLauncher.launch(arrayOf("image/*")) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Edit a Photo", color = FzColors.TextPrimary)
+                        }
+                        OutlinedButton(
+                            onClick = { openPsdLauncher.launch(arrayOf("*/*")) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Open Layered .PSD", color = FzColors.AccentAmber)
+                        }
                     }
                 }
             }
@@ -251,13 +298,13 @@ fun GalleryScreen(viewModel: StudioViewModel) {
         AlertDialog(
             onDismissRequest = { renamingProject = null },
             containerColor = FzColors.PanelSurfaceElevated,
-            title = { Text("Rename Artwork", color = FzColors.TextPrimary) },
+            title = { Text("Rename Document", color = FzColors.TextPrimary) },
             text = {
                 OutlinedTextField(
                     value = renameText,
                     onValueChange = { renameText = it },
                     singleLine = true,
-                    label = { Text("Artwork Title") }
+                    label = { Text("Title") }
                 )
             },
             confirmButton = {
@@ -283,9 +330,7 @@ private fun ProjectCard(
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val thumb = remember(project.thumbnailPath, project.updatedAt) {
-        project.thumbnailPath?.let { path ->
-            BitmapFactory.decodeFile(path)?.asImageBitmap()
-        }
+        project.thumbnailPath?.let { path -> BitmapFactory.decodeFile(path)?.asImageBitmap() }
     }
     val dateLabel = remember(project.updatedAt) {
         SimpleDateFormat("MMM d · h:mm a", Locale.US).format(Date(project.updatedAt))
@@ -342,16 +387,8 @@ private fun ProjectCard(
             }
 
             Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "Artwork Options",
-                        tint = FzColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Rounded.MoreVert, "Options", tint = FzColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }
                 DropdownMenu(
                     expanded = menuExpanded,
@@ -361,26 +398,17 @@ private fun ProjectCard(
                     DropdownMenuItem(
                         text = { Text("Rename", color = FzColors.TextPrimary) },
                         leadingIcon = { Icon(Icons.Rounded.Edit, null, tint = FzColors.TextSecondary) },
-                        onClick = {
-                            menuExpanded = false
-                            onRename()
-                        }
+                        onClick = { menuExpanded = false; onRename() }
                     )
                     DropdownMenuItem(
                         text = { Text("Duplicate", color = FzColors.TextPrimary) },
                         leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, tint = FzColors.TextSecondary) },
-                        onClick = {
-                            menuExpanded = false
-                            onDuplicate()
-                        }
+                        onClick = { menuExpanded = false; onDuplicate() }
                     )
                     DropdownMenuItem(
                         text = { Text("Delete", color = FzColors.Danger) },
                         leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = FzColors.Danger) },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        }
+                        onClick = { menuExpanded = false; onDelete() }
                     )
                 }
             }
@@ -394,7 +422,7 @@ private fun NewCanvasDialog(
     onDismiss: () -> Unit,
     onCreate: (String, Int, Int, Int) -> Unit
 ) {
-    var title by remember { mutableStateOf("Artwork $nextIndex") }
+    var title by remember { mutableStateOf("Document $nextIndex") }
     var widthText by remember { mutableStateOf("2560") }
     var heightText by remember { mutableStateOf("1600") }
     var selectedBg by remember { mutableIntStateOf(0xFFFFFFFF.toInt()) }
@@ -409,9 +437,7 @@ private fun NewCanvasDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = FzColors.PanelSurfaceElevated,
-        title = {
-            Text("New Canvas", color = FzColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-        },
+        title = { Text("New Canvas", color = FzColors.TextPrimary, fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -421,57 +447,32 @@ private fun NewCanvasDialog(
                     label = { Text("Title") },
                     modifier = Modifier.fillMaxWidth()
                 )
-
                 Text("Quick Presets", color = FzColors.TextSecondary, fontSize = 12.sp)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     CanvasPresets.all.chunked(2).forEach { pair ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             pair.forEach { preset ->
-                                val isChosen = widthText == preset.width.toString() &&
-                                    heightText == preset.height.toString()
+                                val chosen = widthText == preset.width.toString() && heightText == preset.height.toString()
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (isChosen) FzColors.AccentSky.copy(alpha = 0.18f)
-                                            else FzColors.CanvasBackdrop
-                                        )
-                                        .border(
-                                            1.dp,
-                                            if (isChosen) FzColors.AccentSky else FzColors.Hairline,
-                                            RoundedCornerShape(10.dp)
-                                        )
+                                        .background(if (chosen) FzColors.AccentSky.copy(alpha = 0.18f) else FzColors.CanvasBackdrop)
+                                        .border(1.dp, if (chosen) FzColors.AccentSky else FzColors.Hairline, RoundedCornerShape(10.dp))
                                         .clickable {
                                             widthText = preset.width.toString()
                                             heightText = preset.height.toString()
                                         }
                                         .padding(horizontal = 10.dp, vertical = 8.dp)
                                 ) {
-                                    Text(
-                                        preset.name,
-                                        color = FzColors.TextPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        "${preset.width} × ${preset.height}",
-                                        color = FzColors.TextMuted,
-                                        fontSize = 10.sp
-                                    )
+                                    Text(preset.name, color = FzColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("${preset.width} × ${preset.height}", color = FzColors.TextMuted, fontSize = 10.sp)
                                 }
                             }
                         }
                     }
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = widthText,
                         onValueChange = { widthText = it.filter(Char::isDigit).take(4) },
@@ -487,12 +488,8 @@ private fun NewCanvasDialog(
                         modifier = Modifier.weight(1f)
                     )
                 }
-
-                Text("Paper Tone", color = FzColors.TextSecondary, fontSize = 12.sp)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Text("Background Tone", color = FzColors.TextSecondary, fontSize = 12.sp)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     paperOptions.forEach { (label, colorInt) ->
                         val active = selectedBg == colorInt
                         Row(
@@ -500,11 +497,7 @@ private fun NewCanvasDialog(
                                 .weight(1f)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(FzColors.CanvasBackdrop)
-                                .border(
-                                    1.dp,
-                                    if (active) FzColors.AccentSky else FzColors.Hairline,
-                                    RoundedCornerShape(8.dp)
-                                )
+                                .border(1.dp, if (active) FzColors.AccentSky else FzColors.Hairline, RoundedCornerShape(8.dp))
                                 .clickable { selectedBg = colorInt }
                                 .padding(horizontal = 6.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -531,18 +524,11 @@ private fun NewCanvasDialog(
                     val h = (heightText.toIntOrNull() ?: 1600).coerceIn(256, 4096)
                     onCreate(title, w, h, selectedBg)
                 },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = FzColors.AccentSky,
-                    contentColor = Color(0xFF0A141A)
-                )
-            ) {
-                Text("Create Canvas", fontWeight = FontWeight.SemiBold)
-            }
+                colors = ButtonDefaults.buttonColors(containerColor = FzColors.AccentSky, contentColor = Color(0xFF0A141A))
+            ) { Text("Create Canvas", fontWeight = FontWeight.SemiBold) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = FzColors.TextSecondary)
-            }
+            TextButton(onClick = onDismiss) { Text("Cancel", color = FzColors.TextSecondary) }
         }
     )
 }

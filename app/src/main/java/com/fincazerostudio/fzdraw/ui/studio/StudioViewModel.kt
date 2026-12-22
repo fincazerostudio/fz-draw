@@ -3,6 +3,8 @@ package com.fincazerostudio.fzdraw.ui.studio
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -11,20 +13,40 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.fincazerostudio.fzdraw.engine.BrushEngine
 import com.fincazerostudio.fzdraw.engine.CanvasDocument
+import com.fincazerostudio.fzdraw.engine.DrawingLayer
+import com.fincazerostudio.fzdraw.engine.ExportImageFormat
+import com.fincazerostudio.fzdraw.engine.ImageFiltersEngine
 import com.fincazerostudio.fzdraw.engine.ProjectStorage
+import com.fincazerostudio.fzdraw.engine.SelectionManager
 import com.fincazerostudio.fzdraw.model.ActiveBrushConfig
 import com.fincazerostudio.fzdraw.model.BrushPreset
 import com.fincazerostudio.fzdraw.model.BuiltInBrushes
 import com.fincazerostudio.fzdraw.model.ColorPalette
 import com.fincazerostudio.fzdraw.model.DrawingGuideMode
 import com.fincazerostudio.fzdraw.model.DrawingTool
+import com.fincazerostudio.fzdraw.model.GradientToolConfig
+import com.fincazerostudio.fzdraw.model.ImageAdjustments
 import com.fincazerostudio.fzdraw.model.LayerBlendMode
 import com.fincazerostudio.fzdraw.model.LayerState
+import com.fincazerostudio.fzdraw.model.LayerStyle
 import com.fincazerostudio.fzdraw.model.ProjectSummary
+import com.fincazerostudio.fzdraw.model.SelectionCombineMode
+import com.fincazerostudio.fzdraw.model.ShapeToolConfig
 import com.fincazerostudio.fzdraw.model.StudioPreferences
+import com.fincazerostudio.fzdraw.model.TextToolConfig
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class InspectorTab(val label: String) {
+    LAYERS("Layers"),
+    ADJUST("Adjust"),
+    COLOR("Color"),
+    BRUSHES("Brushes"),
+    HISTORY("History")
+}
 
 enum class ActivePopover {
     NONE,
@@ -44,6 +66,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     val storage = ProjectStorage(application.applicationContext)
     val brushEngine = BrushEngine()
+    val selectionManager = SelectionManager()
 
     // Navigation & Gallery
     var currentScreen by mutableStateOf(AppScreen.GALLERY)
@@ -59,7 +82,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var documentTitle by mutableStateOf("Untitled Artwork")
         private set
 
-    // Reactive UI mirror of layer list & undo state (incremented whenever canvas mutates)
+    // Reactive UI mirror of document state
     var canvasRevision by mutableIntStateOf(0)
         private set
     var layerStates by mutableStateOf<List<LayerState>>(emptyList())
@@ -74,31 +97,37 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var canRedo by mutableStateOf(false)
         private set
+    var hasSelection by mutableStateOf(false)
+        private set
+    var isTransformPending by mutableStateOf(false)
+    var undoHistoryLabels by mutableStateOf<List<String>>(emptyList())
+        private set
+    var redoHistoryLabels by mutableStateOf<List<String>>(emptyList())
+        private set
 
     // Tool & Brush State
     var activeTool by mutableStateOf(DrawingTool.BRUSH)
         private set
+    var selectionCombineMode by mutableStateOf(SelectionCombineMode.REPLACE)
+    var shapeConfig by mutableStateOf(ShapeToolConfig())
+    var gradientConfig by mutableStateOf(GradientToolConfig())
+    var textConfig by mutableStateOf(TextToolConfig())
+
     var brushConfig by mutableStateOf(ActiveBrushConfig())
         private set
     var eraserConfig by mutableStateOf(
-        ActiveBrushConfig(
-            preset = BuiltInBrushes.all[3], // Soft Airbrush / round eraser feel
-            size = 56f,
-            opacity = 1.0f
-        )
+        ActiveBrushConfig(preset = BuiltInBrushes.all[3], size = 56f, opacity = 1.0f)
     )
         private set
     var smudgeConfig by mutableStateOf(
-        ActiveBrushConfig(
-            preset = BuiltInBrushes.all[4],
-            size = 48f,
-            opacity = 0.72f
-        )
+        ActiveBrushConfig(preset = BuiltInBrushes.all[4], size = 48f, opacity = 0.72f)
     )
         private set
 
-    // Color State
+    // Photoshop Foreground & Background Colors
     var activeColor by mutableIntStateOf(0xFF14151A.toInt())
+        private set
+    var secondaryColor by mutableIntStateOf(0xFFFFFFFF.toInt())
         private set
     var previousColor by mutableIntStateOf(0xFF38BDF8.toInt())
         private set
@@ -117,7 +146,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var palettes by mutableStateOf<List<ColorPalette>>(emptyList())
         private set
 
-    // Studio UI state
+    // Docked Right Inspector & Popovers
+    var isRightInspectorOpen by mutableStateOf(true)
+    var inspectorTab by mutableStateOf(InspectorTab.LAYERS)
     var activePopover by mutableStateOf(ActivePopover.NONE)
         private set
     var isFullscreen by mutableStateOf(false)
@@ -128,9 +159,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var hudMessage by mutableStateOf<String?>(null)
         private set
-    var showColorDropOverlay by mutableStateOf(false)
 
-    // Pre-rendered brush stroke preview bitmaps for Brush Library
+    // Live Adjustments state
+    var pendingAdjustments by mutableStateOf(ImageAdjustments())
+        private set
+    var isComputingFilter by mutableStateOf(false)
+        private set
+    private var filterPreviewJob: Job? = null
+
     val brushPreviews: Map<String, Bitmap> by lazy {
         BuiltInBrushes.all.associate { preset ->
             preset.id to brushEngine.renderBrushPreview(preset, 360, 76, 0xFFF3F4F6.toInt())
@@ -153,17 +189,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             else -> brushConfig
         }
 
+    // --- Project & File Operations ---
+
     fun refreshProjects() {
-        viewModelScope.launch {
-            projects = storage.listProjects()
-        }
+        viewModelScope.launch { projects = storage.listProjects() }
     }
 
     fun createNewProject(title: String, width: Int, height: Int, bgColor: Int = Color.WHITE) {
         viewModelScope.launch {
             isLoadingDocument = true
+            clearPendingAdjustmentsPreview()
             saveCurrentDocumentNow()
             document?.recycle()
+            selectionManager.deselect()
             val newDoc = CanvasDocument(
                 title = title.trim().ifEmpty { "Artwork ${projects.size + 1}" },
                 width = width.coerceIn(256, 4096),
@@ -183,11 +221,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun openPhotoAsNewDocument(uri: Uri) {
+        viewModelScope.launch {
+            isLoadingDocument = true
+            clearPendingAdjustmentsPreview()
+            saveCurrentDocumentNow()
+            val bmp = storage.decodeBitmapFromUri(uri, maxDim = 3072)
+            if (bmp == null) {
+                isLoadingDocument = false
+                showHud("Could not decode image")
+                return@launch
+            }
+            document?.recycle()
+            selectionManager.deselect()
+            val photoLayer = DrawingLayer(LayerState(name = "Photo"), bmp)
+            val newDoc = CanvasDocument(
+                title = "Photo Edit ${projects.size + 1}",
+                width = bmp.width,
+                height = bmp.height,
+                backgroundColor = Color.WHITE,
+                backgroundVisible = false,
+                initialLayers = listOf(photoLayer)
+            )
+            document = newDoc
+            syncDocumentState()
+            activePopover = ActivePopover.NONE
+            currentScreen = AppScreen.STUDIO
+            isLoadingDocument = false
+            storage.saveDocument(newDoc)
+            refreshProjects()
+            showHud("Opened Photo (${bmp.width} × ${bmp.height})")
+        }
+    }
+
+    fun placePhotoAsNewLayer(uri: Uri) {
+        val doc = document ?: return
+        viewModelScope.launch {
+            isLoadingDocument = true
+            val bmp = storage.decodeBitmapFromUri(uri, maxDim = 3072)
+            if (bmp != null) {
+                doc.placeBitmapAsNewLayer(bmp, "Placed Photo")
+                bmp.recycle()
+                syncDocumentState()
+                scheduleAutosave()
+                showHud("Placed Photo as Layer")
+            } else {
+                showHud("Could not read image")
+            }
+            isLoadingDocument = false
+        }
+    }
+
+    fun importPsdDocument(uri: Uri) {
+        viewModelScope.launch {
+            isLoadingDocument = true
+            clearPendingAdjustmentsPreview()
+            saveCurrentDocumentNow()
+            val result = storage.importPsdFromUri(uri, "PSD ${projects.size + 1}")
+            result.onSuccess { psdDoc ->
+                document?.recycle()
+                selectionManager.deselect()
+                document = psdDoc
+                syncDocumentState()
+                activePopover = ActivePopover.NONE
+                currentScreen = AppScreen.STUDIO
+                storage.saveDocument(psdDoc)
+                refreshProjects()
+                showHud("Opened PSD (${psdDoc.layers.size} layers)")
+            }.onFailure { err ->
+                showHud("PSD import failed: ${err.localizedMessage ?: "unsupported"}")
+            }
+            isLoadingDocument = false
+        }
+    }
+
     fun openProject(projectId: String) {
         viewModelScope.launch {
             isLoadingDocument = true
+            clearPendingAdjustmentsPreview()
             saveCurrentDocumentNow()
             document?.recycle()
+            selectionManager.deselect()
             val loaded = storage.loadDocument(projectId)
             if (loaded != null) {
                 document = loaded
@@ -204,6 +318,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun returnToGallery() {
         viewModelScope.launch {
+            clearPendingAdjustmentsPreview()
             activePopover = ActivePopover.NONE
             isFullscreen = false
             saveCurrentDocumentNow()
@@ -250,15 +365,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // --- Tools & Brushes ---
+
     fun selectTool(tool: DrawingTool) {
-        if (tool == DrawingTool.BRUSH && activeTool == DrawingTool.BRUSH) {
-            togglePopover(ActivePopover.BRUSHES)
-        } else {
-            activeTool = tool
-            if (tool != DrawingTool.BRUSH) {
-                activePopover = ActivePopover.NONE
-            }
-        }
+        activeTool = tool
+        activePopover = ActivePopover.NONE
     }
 
     fun selectBrushPreset(preset: BrushPreset) {
@@ -321,6 +432,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         brushConfig = brushConfig.copy(tiltEnabled = enabled)
     }
 
+    // --- Foreground / Background Colors & Palettes ---
+
     fun setColor(color: Int, recordRecent: Boolean = true) {
         val opaque = color or 0xFF000000.toInt()
         if (opaque != activeColor) {
@@ -335,15 +448,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun swapFgBgColors() {
+        val tmp = activeColor
+        activeColor = secondaryColor
+        secondaryColor = tmp
+        previousColor = tmp
+        showHud("Swapped FG / BG")
+    }
+
+    fun resetDefaultBwColors() {
+        previousColor = activeColor
+        activeColor = Color.BLACK
+        secondaryColor = Color.WHITE
+        showHud("Default Black / White")
+    }
+
     fun addColorToPalette(paletteId: String, color: Int) {
         val opaque = color or 0xFF000000.toInt()
         palettes = palettes.map { p ->
-            if (p.id == paletteId && opaque !in p.colors) {
-                p.copy(colors = p.colors + opaque)
-            } else p
+            if (p.id == paletteId && opaque !in p.colors) p.copy(colors = p.colors + opaque) else p
         }
         storage.savePalettes(palettes)
-        showHud("Added color to palette")
+        showHud("Saved swatch to palette")
     }
 
     fun removeColorFromPalette(paletteId: String, index: Int) {
@@ -356,53 +482,218 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createPalette(name: String) {
-        val clean = name.trim().ifEmpty { "My Palette ${palettes.size + 1}" }
+        val clean = name.trim().ifEmpty { "Palette ${palettes.size + 1}" }
         palettes = listOf(ColorPalette(name = clean, colors = listOf(activeColor))) + palettes
         storage.savePalettes(palettes)
-        showHud("Created palette \"$clean\"")
+        showHud("Created \"$clean\"")
     }
 
-    fun togglePopover(popover: ActivePopover) {
-        activePopover = if (activePopover == popover) ActivePopover.NONE else popover
+    // --- Selection Operations ---
+
+    fun notifySelectionChanged() {
+        hasSelection = selectionManager.hasSelection
+        canvasRevision++
     }
 
-    fun dismissPopover() {
-        if (activePopover != ActivePopover.NONE) {
-            activePopover = ActivePopover.NONE
+    fun selectAll() {
+        val doc = document ?: return
+        selectionManager.selectAll(doc.width, doc.height)
+        notifySelectionChanged()
+        showHud("Selected All")
+    }
+
+    fun deselect() {
+        selectionManager.deselect()
+        notifySelectionChanged()
+        showHud("Deselected")
+    }
+
+    fun invertSelection() {
+        val doc = document ?: return
+        selectionManager.invert(doc.width, doc.height)
+        notifySelectionChanged()
+        showHud("Selection Inverted")
+    }
+
+    fun clearSelectionOrLayer() {
+        document?.clearLayer(activeLayerIndex, selectionManager.selectionPath)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud(if (selectionManager.hasSelection) "Cleared Selection" else "Layer Cleared")
+    }
+
+    fun fillSelectionOrLayer() {
+        document?.fillLayer(activeColor, activeLayerIndex, selectionManager.selectionPath)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud(if (selectionManager.hasSelection) "Filled Selection" else "Layer Filled")
+    }
+
+    fun duplicateSelectionToNewLayer() {
+        document?.duplicateSelectionToNewLayer(selectionManager.selectionPath)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud("Layer via Copy")
+    }
+
+    // --- Type, Crop & Rotate 90 ---
+
+    fun addTextAt(text: String, x: Float, y: Float) {
+        if (document?.addTextLayer(text, x, y, activeColor, textConfig) != null) {
+            syncDocumentState()
+            scheduleAutosave()
+            activeTool = DrawingTool.MOVE
+            showHud("Added Type Layer (drag to position)")
         }
     }
 
-    fun toggleFullscreen() {
-        isFullscreen = !isFullscreen
-        if (isFullscreen) activePopover = ActivePopover.NONE
-        showHud(if (isFullscreen) "Fullscreen (4-finger tap to exit)" else "Studio Controls Shown")
+    fun applyCrop(cropRect: Rect) {
+        val doc = document ?: return
+        val cropped = doc.createCroppedDocument(cropRect) ?: run {
+            showHud("Crop region too small")
+            return
+        }
+        clearPendingAdjustmentsPreview()
+        selectionManager.deselect()
+        doc.recycle()
+        document = cropped
+        activeTool = DrawingTool.BRUSH
+        syncDocumentState()
+        scheduleAutosave()
+        showHud("Cropped to ${cropped.width} × ${cropped.height}")
     }
 
-    fun setDrawingGuide(mode: DrawingGuideMode) {
-        guideMode = mode
-        showHud("Guide: ${mode.label}")
+    fun rotateCanvas90(clockwise: Boolean) {
+        val doc = document ?: return
+        clearPendingAdjustmentsPreview()
+        selectionManager.deselect()
+        val rotated = doc.createRotated90Document(clockwise)
+        doc.recycle()
+        document = rotated
+        syncDocumentState()
+        scheduleAutosave()
+        showHud(if (clockwise) "Rotated 90° CW" else "Rotated 90° CCW")
     }
 
-    fun updatePreferences(transform: (StudioPreferences) -> StudioPreferences) {
-        preferences = transform(preferences)
-        storage.savePreferences(preferences)
+    // --- Live Adjustments & Filters ---
+
+    fun updatePendingAdjustments(transform: (ImageAdjustments) -> ImageAdjustments) {
+        val next = transform(pendingAdjustments)
+        pendingAdjustments = next
+        val doc = document ?: return
+        val layer = doc.activeLayer
+        val layerId = layer.state.id
+
+        filterPreviewJob?.cancel()
+        if (next.isIdentity) {
+            doc.setLayerPreviewBitmap(null, null)
+            canvasRevision++
+            return
+        }
+
+        filterPreviewJob = viewModelScope.launch {
+            delay(55L) // Smooth responsive debounce during slider drag
+            isComputingFilter = true
+            val srcCopy = layer.copyBitmap()
+            val selCopy = selectionManager.selectionPath?.let { android.graphics.Path(it) }
+            val filtered = withContext(Dispatchers.Default) {
+                val res = ImageFiltersEngine.applyAdjustments(srcCopy, next, selCopy)
+                srcCopy.recycle()
+                res
+            }
+            if (document === doc && doc.activeLayer.state.id == layerId) {
+                doc.setLayerPreviewBitmap(layerId, filtered)
+                canvasRevision++
+            } else {
+                filtered.recycle()
+            }
+            isComputingFilter = false
+        }
     }
 
-    // --- Layer Actions ---
+    fun applyPendingAdjustments() {
+        val doc = document ?: return
+        val adj = pendingAdjustments
+        if (adj.isIdentity) return
+        filterPreviewJob?.cancel()
+        viewModelScope.launch {
+            isComputingFilter = true
+            val srcCopy = doc.activeLayer.copyBitmap()
+            val selCopy = selectionManager.selectionPath?.let { android.graphics.Path(it) }
+            val result = withContext(Dispatchers.Default) {
+                val res = ImageFiltersEngine.applyAdjustments(srcCopy, adj, selCopy)
+                srcCopy.recycle()
+                res
+            }
+            doc.commitActiveLayerReplacement(result, "Color/Filter Adjust")
+            pendingAdjustments = ImageAdjustments()
+            isComputingFilter = false
+            syncDocumentState()
+            scheduleAutosave()
+            showHud("Adjustments Applied")
+        }
+    }
 
-    fun selectLayer(index: Int) {
+    fun clearPendingAdjustmentsPreview() {
+        filterPreviewJob?.cancel()
+        pendingAdjustments = ImageAdjustments()
+        document?.setLayerPreviewBitmap(null, null)
+        canvasRevision++
+    }
+
+    fun applyQuickInvert() = runQuickFilter("Invert Colors") { bmp, sel ->
+        ImageFiltersEngine.invertColors(bmp, sel)
+    }
+
+    fun applyQuickDesaturate() = runQuickFilter("Black & White") { bmp, sel ->
+        ImageFiltersEngine.desaturate(bmp, sel)
+    }
+
+    fun applyQuickAutoContrast() = runQuickFilter("Auto Contrast") { bmp, sel ->
+        ImageFiltersEngine.autoContrast(bmp, sel)
+    }
+
+    private fun runQuickFilter(label: String, op: (Bitmap, android.graphics.Path?) -> Bitmap) {
+        val doc = document ?: return
+        clearPendingAdjustmentsPreview()
+        viewModelScope.launch {
+            isComputingFilter = true
+            val srcCopy = doc.activeLayer.copyBitmap()
+            val selCopy = selectionManager.selectionPath?.let { android.graphics.Path(it) }
+            val result = withContext(Dispatchers.Default) {
+                val out = op(srcCopy, selCopy)
+                srcCopy.recycle()
+                out
+            }
+            doc.commitActiveLayerReplacement(result, label)
+            isComputingFilter = false
+            syncDocumentState()
+            scheduleAutosave()
+            showHud("$label Applied")
+        }
+    }
+
+    // --- Layer Stack, Masks & fx Styles ---
+
+    fun selectLayer(index: Int, editingMask: Boolean = false) {
+        clearPendingAdjustmentsPreview()
         document?.setActiveLayer(index)
+        document?.updateLayerState(index) { st ->
+            st.copy(editingMask = editingMask && st.hasMask)
+        }
         syncDocumentState()
     }
 
     fun addLayer() {
+        clearPendingAdjustmentsPreview()
         document?.addLayer()
         syncDocumentState()
         scheduleAutosave()
-        showHud("Added Layer")
+        showHud("New Layer")
     }
 
     fun duplicateLayer(index: Int) {
+        clearPendingAdjustmentsPreview()
         document?.duplicateLayer(index)
         syncDocumentState()
         scheduleAutosave()
@@ -410,6 +701,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteLayer(index: Int) {
+        clearPendingAdjustmentsPreview()
         if (document?.deleteLayer(index) == true) {
             syncDocumentState()
             scheduleAutosave()
@@ -438,6 +730,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun mergeLayerDown(index: Int) {
+        clearPendingAdjustmentsPreview()
         if (document?.mergeLayerDown(index) == true) {
             syncDocumentState()
             scheduleAutosave()
@@ -466,8 +759,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleLayerAlphaLock(index: Int) {
         document?.updateLayerState(index) { it.copy(alphaLock = !it.alphaLock) }
         syncDocumentState()
-        val locked = document?.layers?.getOrNull(index)?.state?.alphaLock == true
-        showHud(if (locked) "Alpha Lock On" else "Alpha Lock Off")
         scheduleAutosave()
     }
 
@@ -478,8 +769,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         document?.updateLayerState(index) { it.copy(clippingMask = !it.clippingMask) }
         syncDocumentState()
-        val masked = document?.layers?.getOrNull(index)?.state?.clippingMask == true
-        showHud(if (masked) "Clipping Mask On" else "Clipping Mask Off")
         scheduleAutosave()
     }
 
@@ -495,18 +784,51 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         scheduleAutosave()
     }
 
-    fun clearLayer(index: Int) {
-        document?.clearLayer(index)
+    fun addLayerMask(index: Int = activeLayerIndex) {
+        document?.addLayerMask(index, selectionManager.selectionPath)
         syncDocumentState()
         scheduleAutosave()
-        showHud("Layer Cleared")
+        showHud("Added Layer Mask (paint Black to hide, White to reveal)")
+    }
+
+    fun invertLayerMask(index: Int = activeLayerIndex) {
+        document?.invertLayerMask(index)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud("Mask Inverted")
+    }
+
+    fun toggleLayerMaskEnabled(index: Int = activeLayerIndex) {
+        document?.updateLayerState(index) { it.copy(maskEnabled = !it.maskEnabled) }
+        syncDocumentState()
+        scheduleAutosave()
+    }
+
+    fun deleteLayerMask(index: Int = activeLayerIndex) {
+        document?.deleteLayerMask(index)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud("Mask Deleted")
+    }
+
+    fun updateLayerStyle(index: Int, transform: (LayerStyle) -> LayerStyle) {
+        document?.updateLayerState(index) { it.copy(style = transform(it.style)) }
+        syncDocumentState()
+        scheduleAutosave()
+    }
+
+    fun clearLayer(index: Int) {
+        document?.clearLayer(index, selectionManager.selectionPath)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud("Cleared")
     }
 
     fun fillLayerWithActiveColor(index: Int) {
-        document?.fillLayer(activeColor, index)
+        document?.fillLayer(activeColor, index, selectionManager.selectionPath)
         syncDocumentState()
         scheduleAutosave()
-        showHud("Layer Filled")
+        showHud("Filled")
     }
 
     fun updateBackgroundColor(color: Int) {
@@ -529,14 +851,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         showHud(if (horizontal) "Flipped Horizontally" else "Flipped Vertically")
     }
 
-    // --- Undo / Redo & Stroke Commit ---
+    // --- UI Controls & History ---
 
-    fun onStrokeCommitted() {
+    fun togglePopover(popover: ActivePopover) {
+        activePopover = if (activePopover == popover) ActivePopover.NONE else popover
+    }
+
+    fun dismissPopover() {
+        if (activePopover != ActivePopover.NONE) activePopover = ActivePopover.NONE
+    }
+
+    fun toggleFullscreen() {
+        isFullscreen = !isFullscreen
+        if (isFullscreen) activePopover = ActivePopover.NONE
+        showHud(if (isFullscreen) "Fullscreen (4-finger tap to exit)" else "Workspace Shown")
+    }
+
+    fun setDrawingGuide(mode: DrawingGuideMode) {
+        guideMode = mode
+        showHud("Guide: ${mode.label}")
+    }
+
+    fun updatePreferences(transform: (StudioPreferences) -> StudioPreferences) {
+        preferences = transform(preferences)
+        storage.savePreferences(preferences)
+    }
+
+    fun onDocumentMutated() {
         syncDocumentState()
         scheduleAutosave()
     }
 
     fun undo() {
+        clearPendingAdjustmentsPreview()
         if (document?.undo() == true) {
             syncDocumentState()
             scheduleAutosave()
@@ -545,6 +892,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun redo() {
+        clearPendingAdjustmentsPreview()
         if (document?.redo() == true) {
             syncDocumentState()
             scheduleAutosave()
@@ -552,16 +900,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun exportArtwork(asPng: Boolean, transparentBg: Boolean = false) {
+    fun exportImage(format: ExportImageFormat) {
         val doc = document ?: return
         viewModelScope.launch {
-            showHud("Exporting...")
-            val res = storage.exportToDeviceGallery(doc, asPng = asPng, transparentBg = transparentBg)
-            res.onSuccess { filename ->
-                showHud("Saved to Pictures/FZ Draw/$filename")
-            }.onFailure { err ->
-                showHud("Export failed: ${err.localizedMessage ?: "error"}")
-            }
+            showHud("Exporting ${format.label}...")
+            val res = storage.exportImageToGallery(doc, format)
+            res.onSuccess { name -> showHud("Saved to Pictures/FZ Draw/$name") }
+                .onFailure { err -> showHud("Export failed: ${err.localizedMessage ?: "error"}") }
+        }
+    }
+
+    fun exportPsd() {
+        val doc = document ?: return
+        viewModelScope.launch {
+            showHud("Writing layered PSD...")
+            val res = storage.exportPsdToDownloads(doc)
+            res.onSuccess { name -> showHud("Saved PSD to Downloads/FZ Draw/$name") }
+                .onFailure { err -> showHud("PSD export failed: ${err.localizedMessage ?: "error"}") }
         }
     }
 
@@ -569,7 +924,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         hudMessage = message
         hudJob?.cancel()
         hudJob = viewModelScope.launch {
-            delay(1700L)
+            delay(1800L)
             hudMessage = null
         }
     }
@@ -583,6 +938,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         backgroundVisible = doc.backgroundVisible
         canUndo = doc.canUndo
         canRedo = doc.canRedo
+        hasSelection = selectionManager.hasSelection
+        val (uLabels, rLabels) = doc.getHistoryTimeline()
+        undoHistoryLabels = uLabels
+        redoHistoryLabels = rLabels
         canvasRevision++
     }
 
