@@ -89,7 +89,7 @@ fun RightInspectorPanel(
 ) {
     Column(
         modifier = modifier
-            .width(304.dp)
+            .width(272.dp)
             .fillMaxHeight()
             .background(FzColors.PanelSurface)
             .border(width = 1.dp, color = FzColors.Hairline)

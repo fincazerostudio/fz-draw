@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import com.fincazerostudio.fzdraw.engine.ExportImageFormat
 import com.fincazerostudio.fzdraw.model.BuiltInBrushes
 import com.fincazerostudio.fzdraw.model.DrawingGuideMode
@@ -134,6 +135,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
         ) {
             // 1. Adobe Photoshop Top Menu Bar
             if (!viewModel.isFullscreen) {
+                Column(modifier = Modifier.fillMaxWidth().zIndex(3f)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -383,6 +385,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                 // 2. Authentic Adobe Contextual Tool Options Bar
                 ToolOptionsBar(viewModel = viewModel, canvasViewRef = canvasViewRef)
                 HorizontalDivider(color = FzColors.Hairline)
+                }
             }
 
             // 3. Main Photoshop Workspace Row: Left Toolbar | Center Canvas | Docked Right Panels
@@ -392,40 +395,45 @@ fun StudioScreen(viewModel: StudioViewModel) {
                     .weight(1f)
             ) {
                 if (!viewModel.isFullscreen && !isLeftHanded) {
-                    PhotoshopLeftToolbar(
-                        viewModel = viewModel,
-                        onFgOriginChanged = { },
-                        onColorDropStart = { pos ->
-                            viewModel.dismissPopover()
-                            colorDropActive = true
-                            colorDropRootPos = pos
-                        },
-                        onColorDropDrag = { delta -> colorDropRootPos += delta },
-                        onColorDropEnd = {
-                            colorDropActive = false
-                            val lx = colorDropRootPos.x - canvasRootOffset.x
-                            val ly = colorDropRootPos.y - canvasRootOffset.y
-                            canvasViewRef?.performColorDropAtScreenPos(lx, ly, viewModel.activeColor)
-                        },
-                        onQuickMaskToggled = {
-                            viewModel.toggleQuickMaskMode()
-                            canvasViewRef?.ensureAntsTicker()
-                        }
-                    )
+                    Box(modifier = Modifier.fillMaxHeight().zIndex(2f)) {
+                        PhotoshopLeftToolbar(
+                            viewModel = viewModel,
+                            onFgOriginChanged = { },
+                            onColorDropStart = { pos ->
+                                viewModel.dismissPopover()
+                                colorDropActive = true
+                                colorDropRootPos = pos
+                            },
+                            onColorDropDrag = { delta -> colorDropRootPos += delta },
+                            onColorDropEnd = {
+                                colorDropActive = false
+                                val lx = colorDropRootPos.x - canvasRootOffset.x
+                                val ly = colorDropRootPos.y - canvasRootOffset.y
+                                canvasViewRef?.performColorDropAtScreenPos(lx, ly, viewModel.activeColor)
+                            },
+                            onQuickMaskToggled = {
+                                viewModel.toggleQuickMaskMode()
+                                canvasViewRef?.ensureAntsTicker()
+                            }
+                        )
+                    }
                 }
 
-                // Center 90Hz Canvas Pasteboard
+                // Center 90Hz Canvas Pasteboard (strictly clipped to bounds so AndroidView never overdraws toolbars)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .clip(androidx.compose.ui.graphics.RectangleShape)
                 ) {
                     AndroidView(
                         modifier = Modifier
                             .fillMaxSize()
+                            .clip(androidx.compose.ui.graphics.RectangleShape)
                             .onGloballyPositioned { coords -> canvasRootOffset = coords.positionInRoot() },
                         factory = { ctx ->
                             DrawingCanvasView(ctx).apply {
+                                clipToOutline = true
                                 brushEngine = viewModel.brushEngine
                                 selectionManager = viewModel.selectionManager
                                 document = viewModel.document
@@ -609,7 +617,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                     }
 
                     Text(
-                        text = "${viewModel.activeTool.label} (${viewModel.activeTool.shortcut}) · Offline",
+                        text = "${viewModel.activeTool.label} (${viewModel.activeTool.shortcut}) · v3.1 Offline",
                         color = FzColors.TextMuted,
                         fontSize = 10.sp
                     )

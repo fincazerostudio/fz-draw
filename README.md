@@ -32,5 +32,5 @@ A **100% offline, zero-ads, zero-tracking, zero-paywall** Photoshop / PhotoCraft
 
 ## Installing on Your Lenovo Idea Tab
 
-1. Download **`FZ-Draw-v3.0.0.apk`** from the **Releases** tab (or [`dist/FZ-Draw-v3.0.0.apk`](dist/FZ-Draw-v3.0.0.apk)).
+1. Download **`FZ-Draw-v3.1.0.apk`** from the **Releases** tab (or [`dist/FZ-Draw-v3.1.0.apk`](dist/FZ-Draw-v3.1.0.apk)).
 2. Tap the APK in your tablet's **Files** app and tap **Install** (enable *Install unknown apps* once if prompted).

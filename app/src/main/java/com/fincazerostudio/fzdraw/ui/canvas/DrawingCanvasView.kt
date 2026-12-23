@@ -225,7 +225,10 @@ class DrawingCanvasView @JvmOverloads constructor(
     }
 
     // Paints (Adobe Photoshop Dark Pasteboard #1E1E1E)
-    private val workspaceBgColor = 0xFF1E1E1E.toInt()
+    private val workspaceBgPaint = Paint().apply {
+        color = 0xFF1E1E1E.toInt()
+        style = Paint.Style.FILL
+    }
     private val canvasBitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val quickMaskOverlayPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 135 }
     private val canvasShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x77000000 }
@@ -298,7 +301,12 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (!hasInitializedViewport && document != null && w > 0 && h > 0) fitToScreen()
+        if (document != null && w > 0 && h > 0) {
+            val orientationFlipped = (oldw > 0 && oldh > 0) && ((w > h) != (oldw > oldh))
+            if (!hasInitializedViewport || orientationFlipped) {
+                fitToScreen()
+            }
+        }
     }
 
     fun fitToScreen() {
@@ -1143,9 +1151,15 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        canvas.drawColor(workspaceBgColor)
+        val rootSave = canvas.save()
+        canvas.clipRect(0, 0, width, height)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), workspaceBgPaint)
 
-        val doc = document ?: return
+        val doc = document
+        if (doc == null) {
+            canvas.restoreToCount(rootSave)
+            return
+        }
         if (!hasInitializedViewport && width > 0 && height > 0) fitToScreen()
 
         canvas.save()
@@ -1208,6 +1222,7 @@ class DrawingCanvasView @JvmOverloads constructor(
         }
 
         if (isEyedropperActive) drawEyedropperLoupe(canvas)
+        canvas.restoreToCount(rootSave)
     }
 
     private fun drawTransformOverlay(canvas: Canvas, invScale: Float) {
