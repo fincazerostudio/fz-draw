@@ -379,6 +379,28 @@ private fun DockedLayersTab(viewModel: StudioViewModel) {
                         },
                         onValue = { v -> viewModel.updateLayerStyle(activeIdx) { it.copy(outerGlowRadius = v) } }
                     )
+                    FxToggleSlider(
+                        label = "Inner Shadow",
+                        enabled = st.innerShadowEnabled,
+                        value = st.innerShadowRadius,
+                        range = 2f..44f,
+                        onToggle = { on ->
+                            viewModel.updateLayerStyle(activeIdx) { it.copy(innerShadowEnabled = on) }
+                        },
+                        onValue = { v -> viewModel.updateLayerStyle(activeIdx) { it.copy(innerShadowRadius = v) } }
+                    )
+                    FxToggleSlider(
+                        label = "Color Overlay",
+                        enabled = st.colorOverlayEnabled,
+                        value = st.colorOverlayOpacity * 100f,
+                        range = 10f..100f,
+                        onToggle = { on ->
+                            viewModel.updateLayerStyle(activeIdx) {
+                                it.copy(colorOverlayEnabled = on, colorOverlayColor = viewModel.activeColor)
+                            }
+                        },
+                        onValue = { v -> viewModel.updateLayerStyle(activeIdx) { it.copy(colorOverlayOpacity = v / 100f) } }
+                    )
                 }
             }
         }
@@ -649,11 +671,19 @@ private fun DockedAdjustmentsTab(viewModel: StudioViewModel) {
         // Quick 1-tap photo adjustments
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             QuickFilterChip("Auto Tone", Modifier.weight(1f)) { viewModel.applyQuickAutoContrast() }
-            QuickFilterChip("B&W", Modifier.weight(1f)) { viewModel.applyQuickDesaturate() }
-            QuickFilterChip("Invert", Modifier.weight(1f)) { viewModel.applyQuickInvert() }
+            QuickFilterChip("B&W", Modifier.weight(0.75f)) { viewModel.applyQuickDesaturate() }
+            QuickFilterChip("Invert", Modifier.weight(0.85f)) { viewModel.applyQuickInvert() }
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            QuickFilterChip("Sepia", Modifier.weight(1f)) { viewModel.applyQuickSepia() }
+            QuickFilterChip("Gradient Map (FG→BG)", Modifier.weight(1.6f)) { viewModel.applyQuickGradientMap() }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -719,6 +749,16 @@ private fun DockedAdjustmentsTab(viewModel: StudioViewModel) {
             AdjSlider("Film Grain", adj.grain, 0f..0.5f, "${(adj.grain * 200).roundToInt()}%", FzColors.AccentAmber) { v ->
                 viewModel.updatePendingAdjustments { it.copy(grain = v) }
             }
+            AdjSlider(
+                label = "Posterize",
+                value = adj.posterizeLevels.toFloat(),
+                range = 0f..16f,
+                readout = if (adj.posterizeLevels < 2) "Off" else "${adj.posterizeLevels} lvls",
+                accent = FzColors.AccentAmber
+            ) { v ->
+                val lv = v.roundToInt()
+                viewModel.updatePendingAdjustments { it.copy(posterizeLevels = if (lv < 2) 0 else lv) }
+            }
         }
 
         // Apply / Reset Sticky Bar
@@ -773,6 +813,10 @@ private fun DockedHistoryTab(viewModel: StudioViewModel) {
                     Icon(Icons.AutoMirrored.Rounded.Redo, "Redo", tint = if (viewModel.canRedo) FzColors.AccentSky else FzColors.TextMuted, modifier = Modifier.size(18.dp))
                 }
             }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        QuickFilterChip("Set History Brush Snapshot (Y)", Modifier.fillMaxWidth()) {
+            viewModel.captureHistorySnapshot()
         }
         Spacer(modifier = Modifier.height(6.dp))
         HorizontalDivider(color = FzColors.Hairline)

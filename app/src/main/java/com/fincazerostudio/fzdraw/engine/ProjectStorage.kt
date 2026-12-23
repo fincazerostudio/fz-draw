@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import com.fincazerostudio.fzdraw.model.BrushKind
+import com.fincazerostudio.fzdraw.model.BrushPreset
 import com.fincazerostudio.fzdraw.model.ColorPalette
 import com.fincazerostudio.fzdraw.model.DefaultPalettes
 import com.fincazerostudio.fzdraw.model.Handedness
@@ -37,8 +39,8 @@ enum class ExportImageFormat(val label: String, val ext: String, val mime: Strin
 }
 
 /**
- * 100% local, offline-only project storage, MediaStore exporter (PNG/JPG/WebP/PSD),
- * and zero-permission Android document/photo importer.
+ * 100% local, offline-only project storage, custom brush & tip storage, MediaStore exporter (PNG/JPG/WebP/PSD),
+ * and zero-permission Android document/photo/.ABR importer.
  */
 class ProjectStorage(private val context: Context) {
 
@@ -50,6 +52,12 @@ class ProjectStorage(private val context: Context) {
 
     private val palettesFile: File
         get() = File(context.filesDir, "palettes.json")
+
+    private val customBrushesFile: File
+        get() = File(context.filesDir, "custom_brushes.json")
+
+    private val brushTipsDir: File
+        get() = File(context.filesDir, "brush_tips").apply { mkdirs() }
 
     suspend fun listProjects(): List<ProjectSummary> = withContext(Dispatchers.IO) {
         val dirs = projectsRoot.listFiles { f -> f.isDirectory } ?: return@withContext emptyList()
@@ -461,6 +469,167 @@ class ProjectStorage(private val context: Context) {
         }
     }
 
+    // --- Custom Brushes & .ABR Importer ---
+
+    fun saveBrushTipBitmap(id: String, tipBitmap: Bitmap): String {
+        val file = File(brushTipsDir, "tip_$id.png")
+        FileOutputStream(file).use { out ->
+            tipBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        return file.absolutePath
+    }
+
+    fun deleteBrushTipFile(tipPath: String?) {
+        if (tipPath.isNullOrEmpty()) return
+        try {
+            val f = File(tipPath)
+            if (f.exists() && f.parentFile?.absolutePath == brushTipsDir.absolutePath) {
+                f.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun importAbrFromUri(uri: Uri): Result<List<BrushPreset>> = withContext(Dispatchers.IO) {
+        try {
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalStateException("Cannot open .abr file"))
+            val samples = stream.use { AbrParser.parseAbrStream(it, maxBrushes = 24) }
+            if (samples.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("No sampled brush tips found in .abr file"))
+            }
+            val imported = samples.map { sample ->
+                val id = "abr_${UUID.randomUUID().toString().take(8)}"
+                val tipBmp = AbrParser.toTipBitmap(sample, targetSize = 160)
+                val tipPath = saveBrushTipBitmap(id, tipBmp)
+                tipBmp.recycle()
+                BrushPreset(
+                    id = id,
+                    name = sample.name.take(28),
+                    category = "Custom",
+                    description = "Imported Photoshop .ABR brush tip (${sample.width}×${sample.height})",
+                    kind = BrushKind.CUSTOM_SAMPLED,
+                    defaultSize = 68f,
+                    minSize = 4f,
+                    maxSize = 380f,
+                    defaultOpacity = 0.92f,
+                    flow = 0.85f,
+                    spacing = 0.14f,
+                    streamline = 0.22f,
+                    pressureSizeStrength = 0.72f,
+                    pressureOpacityStrength = 0.35f,
+                    hardness = 0.90f,
+                    customTipPath = tipPath,
+                    isCustom = true
+                )
+            }
+            Result.success(imported)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun loadCustomBrushes(): List<BrushPreset> {
+        if (!customBrushesFile.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(customBrushesFile.readText())
+            val out = mutableListOf<BrushPreset>()
+            for (i in 0 until arr.length()) {
+                val j = arr.getJSONObject(i)
+                val kindName = j.optString("kind", BrushKind.HARD_ROUND.name)
+                val kind = BrushKind.entries.firstOrNull { it.name == kindName } ?: BrushKind.HARD_ROUND
+                val tipPath = j.optString("customTipPath", "").takeIf { it.isNotEmpty() && File(it).exists() }
+                if (kind == BrushKind.CUSTOM_SAMPLED && tipPath == null) continue
+                out.add(
+                    BrushPreset(
+                        id = j.optString("id", "custom_${UUID.randomUUID().toString().take(8)}"),
+                        name = j.optString("name", "Custom Brush"),
+                        category = j.optString("category", "Custom"),
+                        description = j.optString("description", "Custom brush preset"),
+                        kind = kind,
+                        defaultSize = j.optDouble("defaultSize", 42.0).toFloat(),
+                        minSize = j.optDouble("minSize", 2.0).toFloat(),
+                        maxSize = j.optDouble("maxSize", 380.0).toFloat(),
+                        defaultOpacity = j.optDouble("defaultOpacity", 0.95).toFloat(),
+                        flow = j.optDouble("flow", 0.88).toFloat(),
+                        spacing = j.optDouble("spacing", 0.10).toFloat(),
+                        streamline = j.optDouble("streamline", 0.25).toFloat(),
+                        pressureSizeStrength = j.optDouble("pressureSizeStrength", 0.75).toFloat(),
+                        pressureOpacityStrength = j.optDouble("pressureOpacityStrength", 0.25).toFloat(),
+                        tiltWidthMultiplier = j.optDouble("tiltWidthMultiplier", 1.25).toFloat(),
+                        tiltSoftensOpacity = j.optDouble("tiltSoftensOpacity", 0.0).toFloat(),
+                        hardness = j.optDouble("hardness", 0.85).toFloat(),
+                        grainAmount = j.optDouble("grainAmount", 0.0).toFloat(),
+                        nibAspectRatio = j.optDouble("nibAspectRatio", 1.0).toFloat(),
+                        fixedNibAngleDeg = j.optDouble("fixedNibAngleDeg", 0.0).toFloat(),
+                        followStrokeDirection = j.optBoolean("followStrokeDirection", false),
+                        flipX = j.optBoolean("flipX", false),
+                        flipY = j.optBoolean("flipY", false),
+                        scatter = j.optDouble("scatter", 0.0).toFloat(),
+                        scatterCount = j.optInt("scatterCount", 1).coerceIn(1, 6),
+                        sizeJitter = j.optDouble("sizeJitter", 0.0).toFloat(),
+                        angleJitter = j.optDouble("angleJitter", 0.0).toFloat(),
+                        roundnessJitter = j.optDouble("roundnessJitter", 0.0).toFloat(),
+                        fgBgMixJitter = j.optDouble("fgBgMixJitter", 0.0).toFloat(),
+                        hueJitter = j.optDouble("hueJitter", 0.0).toFloat(),
+                        saturationJitter = j.optDouble("saturationJitter", 0.0).toFloat(),
+                        brightnessJitter = j.optDouble("brightnessJitter", 0.0).toFloat(),
+                        customTipPath = tipPath,
+                        isCustom = true
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveCustomBrushes(brushes: List<BrushPreset>) {
+        try {
+            val arr = JSONArray()
+            for (b in brushes) {
+                arr.put(JSONObject().apply {
+                    put("id", b.id)
+                    put("name", b.name)
+                    put("category", b.category)
+                    put("description", b.description)
+                    put("kind", b.kind.name)
+                    put("defaultSize", b.defaultSize.toDouble())
+                    put("minSize", b.minSize.toDouble())
+                    put("maxSize", b.maxSize.toDouble())
+                    put("defaultOpacity", b.defaultOpacity.toDouble())
+                    put("flow", b.flow.toDouble())
+                    put("spacing", b.spacing.toDouble())
+                    put("streamline", b.streamline.toDouble())
+                    put("pressureSizeStrength", b.pressureSizeStrength.toDouble())
+                    put("pressureOpacityStrength", b.pressureOpacityStrength.toDouble())
+                    put("tiltWidthMultiplier", b.tiltWidthMultiplier.toDouble())
+                    put("tiltSoftensOpacity", b.tiltSoftensOpacity.toDouble())
+                    put("hardness", b.hardness.toDouble())
+                    put("grainAmount", b.grainAmount.toDouble())
+                    put("nibAspectRatio", b.nibAspectRatio.toDouble())
+                    put("fixedNibAngleDeg", b.fixedNibAngleDeg.toDouble())
+                    put("followStrokeDirection", b.followStrokeDirection)
+                    put("flipX", b.flipX)
+                    put("flipY", b.flipY)
+                    put("scatter", b.scatter.toDouble())
+                    put("scatterCount", b.scatterCount)
+                    put("sizeJitter", b.sizeJitter.toDouble())
+                    put("angleJitter", b.angleJitter.toDouble())
+                    put("roundnessJitter", b.roundnessJitter.toDouble())
+                    put("fgBgMixJitter", b.fgBgMixJitter.toDouble())
+                    put("hueJitter", b.hueJitter.toDouble())
+                    put("saturationJitter", b.saturationJitter.toDouble())
+                    put("brightnessJitter", b.brightnessJitter.toDouble())
+                    if (b.customTipPath != null) put("customTipPath", b.customTipPath)
+                })
+            }
+            customBrushesFile.writeText(arr.toString(2))
+        } catch (_: Exception) {
+        }
+    }
+
     private fun decodeFittedBitmap(path: String, w: Int, h: Int, opts: BitmapFactory.Options): Bitmap {
         val decoded = BitmapFactory.decodeFile(path, opts)
         return when {
@@ -489,6 +658,13 @@ class ProjectStorage(private val context: Context) {
         put("outerGlowColor", s.outerGlowColor)
         put("outerGlowRadius", s.outerGlowRadius.toDouble())
         put("outerGlowOpacity", s.outerGlowOpacity.toDouble())
+        put("innerShadowEnabled", s.innerShadowEnabled)
+        put("innerShadowColor", s.innerShadowColor)
+        put("innerShadowRadius", s.innerShadowRadius.toDouble())
+        put("innerShadowOpacity", s.innerShadowOpacity.toDouble())
+        put("colorOverlayEnabled", s.colorOverlayEnabled)
+        put("colorOverlayColor", s.colorOverlayColor)
+        put("colorOverlayOpacity", s.colorOverlayOpacity.toDouble())
     }
 
     private fun parseStyle(j: JSONObject?): LayerStyle {
@@ -504,9 +680,16 @@ class ProjectStorage(private val context: Context) {
             strokeColor = j.optInt("strokeColor", Color.WHITE),
             strokeWidth = j.optDouble("strokeWidth", 8.0).toFloat(),
             outerGlowEnabled = j.optBoolean("outerGlowEnabled", false),
-            outerGlowColor = j.optInt("outerGlowColor", 0xFF38BDF8.toInt()),
+            outerGlowColor = j.optInt("outerGlowColor", 0xFF2680EB.toInt()),
             outerGlowRadius = j.optDouble("outerGlowRadius", 22.0).toFloat(),
-            outerGlowOpacity = j.optDouble("outerGlowOpacity", 0.75).toFloat()
+            outerGlowOpacity = j.optDouble("outerGlowOpacity", 0.75).toFloat(),
+            innerShadowEnabled = j.optBoolean("innerShadowEnabled", false),
+            innerShadowColor = j.optInt("innerShadowColor", Color.BLACK),
+            innerShadowRadius = j.optDouble("innerShadowRadius", 16.0).toFloat(),
+            innerShadowOpacity = j.optDouble("innerShadowOpacity", 0.55).toFloat(),
+            colorOverlayEnabled = j.optBoolean("colorOverlayEnabled", false),
+            colorOverlayColor = j.optInt("colorOverlayColor", 0xFF2680EB.toInt()),
+            colorOverlayOpacity = j.optDouble("colorOverlayOpacity", 0.65).toFloat()
         )
     }
 }

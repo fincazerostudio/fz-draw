@@ -187,6 +187,10 @@ class CanvasDocument(
     val compositeBitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     private val compositeCanvas: Canvas = Canvas(compositeBitmap)
 
+    // Snapshot bitmap used by History Brush (Y) to paint back earlier pixels
+    var historySnapshotBitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        private set
+
     private var strokeBackupBitmap: Bitmap? = null
     private var strokeBackupLayerId: String? = null
     private var strokeBackupIsMask: Boolean = false
@@ -220,6 +224,14 @@ class CanvasDocument(
             activeLayerIndex = 0
         }
         rebuildComposite()
+        captureHistorySnapshot()
+    }
+
+    fun captureHistorySnapshot() {
+        if (historySnapshotBitmap.isRecycled || historySnapshotBitmap.width != width || historySnapshotBitmap.height != height) {
+            historySnapshotBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        }
+        Canvas(historySnapshotBitmap).drawBitmap(activeLayer.bitmap, 0f, 0f, replacePaint)
     }
 
     val activeLayer: DrawingLayer
@@ -715,6 +727,11 @@ class CanvasDocument(
                 if (config.fillEnabled) layer.canvas.drawOval(rect, fillPaint)
                 if (config.strokeEnabled) layer.canvas.drawOval(rect, strokePaint)
             }
+            ShapeKind.TRIANGLE, ShapeKind.POLYGON, ShapeKind.STAR -> {
+                val shapePath = buildShapePath(rect, config)
+                if (config.fillEnabled) layer.canvas.drawPath(shapePath, fillPaint)
+                if (config.strokeEnabled) layer.canvas.drawPath(shapePath, strokePaint)
+            }
             ShapeKind.LINE -> {
                 strokePaint.color = fillColor or 0xFF000000.toInt()
                 layer.canvas.drawLine(startX, startY, endX, endY, strokePaint)
@@ -738,6 +755,93 @@ class CanvasDocument(
         val after = layer.copyBitmap()
         pushHistory(HistoryAction.PixelPatch("Draw ${config.kind.label}", layer.state.id, false, fullRect, before, after))
         rebuildComposite()
+    }
+
+    fun strokeVectorPath(path: Path, color: Int, strokeWidthPx: Float, selectionPath: Path?) {
+        val layer = activeLayer
+        if (layer.state.locked || !layer.state.visible || path.isEmpty) return
+        val fullRect = Rect(0, 0, width, height)
+        val before = layer.copyBitmap()
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color or 0xFF000000.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = strokeWidthPx.coerceIn(1f, 220f)
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
+        }
+        val sc = layer.canvas.save()
+        if (selectionPath != null && !selectionPath.isEmpty) layer.canvas.clipPath(selectionPath)
+        layer.canvas.drawPath(path, paint)
+        layer.canvas.restoreToCount(sc)
+
+        val after = layer.copyBitmap()
+        pushHistory(HistoryAction.PixelPatch("Stroke Pen Path", layer.state.id, false, fullRect, before, after))
+        rebuildComposite()
+    }
+
+    fun fillVectorPath(path: Path, color: Int, selectionPath: Path?) {
+        val layer = activeLayer
+        if (layer.state.locked || !layer.state.visible || path.isEmpty) return
+        val fullRect = Rect(0, 0, width, height)
+        val before = layer.copyBitmap()
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color or 0xFF000000.toInt()
+            style = Paint.Style.FILL
+            blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
+        }
+        val sc = layer.canvas.save()
+        if (selectionPath != null && !selectionPath.isEmpty) layer.canvas.clipPath(selectionPath)
+        layer.canvas.drawPath(path, paint)
+        layer.canvas.restoreToCount(sc)
+
+        val after = layer.copyBitmap()
+        pushHistory(HistoryAction.PixelPatch("Fill Pen Path", layer.state.id, false, fullRect, before, after))
+        rebuildComposite()
+    }
+
+    fun magicEraseAt(x: Int, y: Int, tolerance: Float, selectionPath: Path? = null): Boolean {
+        val layer = activeLayer
+        if (layer.state.locked || !layer.state.visible) return false
+        beginStrokeUndoCapture()
+        val beforeCopy = if (selectionPath != null && !selectionPath.isEmpty) layer.copyBitmap() else null
+        val dirtyRect = FloodFillEngine.floodFill(
+            bitmap = layer.bitmap,
+            startX = x,
+            startY = y,
+            fillColor = Color.TRANSPARENT,
+            tolerance = tolerance,
+            alphaLock = false
+        )
+        if (dirtyRect != null && !dirtyRect.isEmpty) {
+            if (beforeCopy != null && selectionPath != null) {
+                val erased = layer.copyBitmap()
+                layer.canvas.drawBitmap(beforeCopy, 0f, 0f, replacePaint)
+                val sc = layer.canvas.save()
+                layer.canvas.clipPath(selectionPath)
+                layer.canvas.drawBitmap(erased, 0f, 0f, replacePaint)
+                layer.canvas.restoreToCount(sc)
+                erased.recycle()
+                beforeCopy.recycle()
+            }
+            commitStrokeUndoCapture(dirtyRect, label = "Magic Eraser")
+            rebuildComposite(dirtyRect)
+            return true
+        }
+        beforeCopy?.recycle()
+        cancelStrokeUndoCapture()
+        return false
+    }
+
+    fun straightenActiveLayer(angleDeg: Float) {
+        val layer = activeLayer
+        if (layer.state.locked) return
+        val m = Matrix().apply {
+            postRotate(-angleDeg, width * 0.5f, height * 0.5f)
+        }
+        applyLayerTransform(m, selectionPath = null)
     }
 
     fun addTextLayer(text: String, x: Float, y: Float, color: Int, config: TextToolConfig): DrawingLayer? {
@@ -1187,13 +1291,14 @@ class CanvasDocument(
         val src = getEffectiveSourceBitmap(layer)
         val hasActiveMask = layer.state.hasMask && layer.state.maskEnabled && layer.maskBitmap != null
         val style = layer.state.style
+        val hasOverlayEffects = style.colorOverlayEnabled || style.innerShadowEnabled
 
         // Render live fx Layer Styles (Drop Shadow / Outer Glow / Stroke) behind layer pixels
-        if (style.hasAnyEffect) {
+        if (style.dropShadowEnabled || style.outerGlowEnabled || style.strokeEnabled) {
             drawLayerEffectsBehind(target, src, layer.maskBitmap.takeIf { hasActiveMask }, style, layer.state.opacity)
         }
 
-        if (!hasActiveMask) {
+        if (!hasActiveMask && !hasOverlayEffects) {
             layerPaint.alpha = (layer.state.opacity.coerceIn(0f, 1f) * 255f).toInt()
             layerPaint.blendMode = layer.state.blendMode.androidBlendMode
             target.drawBitmap(src, 0f, 0f, layerPaint)
@@ -1204,7 +1309,12 @@ class CanvasDocument(
             }
             val sc = target.saveLayer(l, t, r, b, groupPaint)
             target.drawBitmap(src, 0f, 0f, null)
-            target.drawBitmap(layer.maskBitmap!!, 0f, 0f, maskPaint)
+            if (hasOverlayEffects) {
+                drawLayerEffectsAbove(target, src, style)
+            }
+            if (hasActiveMask) {
+                target.drawBitmap(layer.maskBitmap!!, 0f, 0f, maskPaint)
+            }
             target.restoreToCount(sc)
         }
     }
@@ -1222,6 +1332,31 @@ class CanvasDocument(
         }
     }
 
+    private fun drawLayerEffectsAbove(target: Canvas, src: Bitmap, style: LayerStyle) {
+        if (style.colorOverlayEnabled && style.colorOverlayOpacity > 0.01f) {
+            val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.colorOverlayColor or 0xFF000000.toInt()
+                alpha = (style.colorOverlayOpacity.coerceIn(0f, 1f) * 255f).toInt()
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+            }
+            target.drawRect(0f, 0f, width.toFloat(), height.toFloat(), tintPaint)
+        }
+        if (style.innerShadowEnabled && style.innerShadowOpacity > 0.01f) {
+            val rad = style.innerShadowRadius.coerceIn(2f, 48f)
+            val invMask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val ic = Canvas(invMask)
+            ic.drawColor(style.innerShadowColor or 0xFF000000.toInt(), PorterDuff.Mode.SRC)
+            ic.drawBitmap(src, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) })
+            val blurPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                alpha = (style.innerShadowOpacity.coerceIn(0f, 1f) * 255f).toInt()
+                maskFilter = BlurMaskFilter(rad, BlurMaskFilter.Blur.NORMAL)
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+            }
+            target.drawBitmap(invMask, rad * 0.25f, rad * 0.35f, blurPaint)
+            invMask.recycle()
+        }
+    }
+
     private fun drawLayerEffectsBehind(
         target: Canvas,
         src: Bitmap,
@@ -1229,7 +1364,6 @@ class CanvasDocument(
         style: LayerStyle,
         layerOpacity: Float
     ) {
-        // Compute alpha source (downsampled slightly for super-fast blurred shadow/glow)
         val alphaSource = if (mask != null) {
             val tmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val c = Canvas(tmp)
@@ -1267,7 +1401,6 @@ class CanvasDocument(
                 colorFilter = PorterDuffColorFilter(style.strokeColor or 0xFF000000.toInt(), PorterDuff.Mode.SRC_IN)
                 alpha = (layerOpacity * 255f).toInt().coerceIn(0, 255)
             }
-            // 12-direction radial outline stamp for crisp vector-like layer stroke
             val dirs = 12
             for (k in 0 until dirs) {
                 val ang = 2.0 * Math.PI * k / dirs
@@ -1284,20 +1417,22 @@ class CanvasDocument(
 
     private fun renderLayerWithMaskAndEffects(layer: DrawingLayer): Bitmap {
         val hasMask = layer.state.hasMask && layer.state.maskEnabled && layer.maskBitmap != null
-        if (!hasMask && !layer.state.style.hasAnyEffect) return layer.bitmap
+        val style = layer.state.style
+        if (!hasMask && !style.hasAnyEffect) return layer.bitmap
         val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
-        if (layer.state.style.hasAnyEffect) {
-            drawLayerEffectsBehind(c, layer.bitmap, layer.maskBitmap.takeIf { hasMask }, layer.state.style, 1f)
+        if (style.dropShadowEnabled || style.outerGlowEnabled || style.strokeEnabled) {
+            drawLayerEffectsBehind(c, layer.bitmap, layer.maskBitmap.takeIf { hasMask }, style, 1f)
+        }
+        val sc = c.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+        c.drawBitmap(layer.bitmap, 0f, 0f, null)
+        if (style.colorOverlayEnabled || style.innerShadowEnabled) {
+            drawLayerEffectsAbove(c, layer.bitmap, style)
         }
         if (hasMask) {
-            val sc = c.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
-            c.drawBitmap(layer.bitmap, 0f, 0f, null)
             c.drawBitmap(layer.maskBitmap!!, 0f, 0f, maskPaint)
-            c.restoreToCount(sc)
-        } else {
-            c.drawBitmap(layer.bitmap, 0f, 0f, null)
         }
+        c.restoreToCount(sc)
         return out
     }
 
@@ -1336,8 +1471,52 @@ class CanvasDocument(
         while (redoStack.isNotEmpty()) redoStack.removeFirst().recycle()
         strokeBackupBitmap?.let { if (!it.isRecycled) it.recycle() }
         strokeBackupBitmap = null
+        if (!historySnapshotBitmap.isRecycled) historySnapshotBitmap.recycle()
         layers.forEach { it.recycle() }
         layers.clear()
         if (!compositeBitmap.isRecycled) compositeBitmap.recycle()
+    }
+
+    companion object {
+        fun buildShapePath(rect: RectF, config: ShapeToolConfig): Path {
+            val path = Path()
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            val rx = (rect.width() * 0.5f).coerceAtLeast(1f)
+            val ry = (rect.height() * 0.5f).coerceAtLeast(1f)
+            when (config.kind) {
+                ShapeKind.TRIANGLE -> {
+                    path.moveTo(cx, rect.top)
+                    path.lineTo(rect.right, rect.bottom)
+                    path.lineTo(rect.left, rect.bottom)
+                    path.close()
+                }
+                ShapeKind.POLYGON -> {
+                    val sides = config.polygonSides.coerceIn(3, 12)
+                    for (i in 0 until sides) {
+                        val a = -Math.PI / 2.0 + 2.0 * Math.PI * i / sides
+                        val px = cx + (rx * cos(a)).toFloat()
+                        val py = cy + (ry * sin(a)).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                }
+                ShapeKind.STAR -> {
+                    val points = config.polygonSides.coerceIn(3, 12)
+                    val inner = config.starInnerRatio.coerceIn(0.18f, 0.85f)
+                    val total = points * 2
+                    for (i in 0 until total) {
+                        val a = -Math.PI / 2.0 + Math.PI * i / points
+                        val mult = if (i % 2 == 0) 1f else inner
+                        val px = cx + (rx * mult * cos(a)).toFloat()
+                        val py = cy + (ry * mult * sin(a)).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                }
+                else -> path.addRect(rect, Path.Direction.CW)
+            }
+            return path
+        }
     }
 }

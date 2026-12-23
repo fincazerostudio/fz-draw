@@ -112,15 +112,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var shapeConfig by mutableStateOf(ShapeToolConfig())
     var gradientConfig by mutableStateOf(GradientToolConfig())
     var textConfig by mutableStateOf(TextToolConfig())
+    var penPathCount by mutableIntStateOf(0)
+    var rulerMeasurement by mutableStateOf<com.fincazerostudio.fzdraw.model.RulerMeasurement?>(null)
+    var mixerWetness by mutableStateOf(0.65f)
+
+    var customBrushes by mutableStateOf<List<BrushPreset>>(emptyList())
+        private set
+    val allBrushes: List<BrushPreset>
+        get() = customBrushes + BuiltInBrushes.all
 
     var brushConfig by mutableStateOf(ActiveBrushConfig())
         private set
     var eraserConfig by mutableStateOf(
-        ActiveBrushConfig(preset = BuiltInBrushes.all[3], size = 56f, opacity = 1.0f)
+        ActiveBrushConfig(preset = BuiltInBrushes.all[0], size = 56f, opacity = 1.0f)
     )
         private set
     var smudgeConfig by mutableStateOf(
-        ActiveBrushConfig(preset = BuiltInBrushes.all[4], size = 48f, opacity = 0.72f)
+        ActiveBrushConfig(preset = BuiltInBrushes.all[1], size = 48f, opacity = 0.72f)
     )
         private set
 
@@ -181,10 +189,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         private set
     private var filterPreviewJob: Job? = null
 
-    val brushPreviews: Map<String, Bitmap> by lazy {
-        BuiltInBrushes.all.associate { preset ->
-            preset.id to brushEngine.renderBrushPreview(preset, 360, 76, 0xFFEBEBEB.toInt())
+    private val previewCache = HashMap<String, Bitmap>()
+    var brushPreviewRevision by mutableIntStateOf(0)
+        private set
+
+    fun getBrushPreview(preset: BrushPreset): Bitmap {
+        return previewCache.getOrPut(preset.id) {
+            brushEngine.renderBrushPreview(preset, 320, 68, 0xFFEBEBEB.toInt())
         }
+    }
+
+    fun renderLiveBrushStudioPreview(preset: BrushPreset): Bitmap {
+        brushEngine.secondaryColor = secondaryColor
+        return brushEngine.renderBrushPreview(preset, 440, 88, 0xFFF3F4F6.toInt())
     }
 
     private var hudJob: Job? = null
@@ -193,12 +210,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     init {
         preferences = storage.loadPreferences()
         palettes = storage.loadPalettes()
+        customBrushes = storage.loadCustomBrushes()
         refreshProjects()
     }
 
     val currentToolBrushConfig: ActiveBrushConfig
         get() = when (activeTool) {
-            DrawingTool.ERASER -> eraserConfig
+            DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER -> eraserConfig
             DrawingTool.SMUDGE -> smudgeConfig
             else -> brushConfig
         }
@@ -453,7 +471,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectBrushPreset(preset: BrushPreset) {
         when (activeTool) {
-            DrawingTool.ERASER -> {
+            DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER -> {
                 eraserConfig = eraserConfig.copy(
                     preset = preset,
                     size = preset.defaultSize.coerceIn(preset.minSize, preset.maxSize)
@@ -466,7 +484,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             else -> {
-                activeTool = DrawingTool.BRUSH
+                if (activeTool != DrawingTool.MIXER_BRUSH && activeTool != DrawingTool.PIXEL_PENCIL &&
+                    activeTool != DrawingTool.COLOR_REPLACEMENT && activeTool != DrawingTool.HISTORY_BRUSH
+                ) {
+                    selectTool(DrawingTool.BRUSH)
+                }
                 brushConfig = brushConfig.copy(
                     preset = preset,
                     size = preset.defaultSize,
@@ -479,7 +501,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateBrushSize(size: Float) {
         when (activeTool) {
-            DrawingTool.ERASER -> {
+            DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER -> {
                 val p = eraserConfig.preset
                 eraserConfig = eraserConfig.copy(size = size.coerceIn(p.minSize, p.maxSize))
             }
@@ -497,18 +519,227 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun updateBrushOpacity(opacity: Float) {
         val clamped = opacity.coerceIn(0.02f, 1f)
         when (activeTool) {
-            DrawingTool.ERASER -> eraserConfig = eraserConfig.copy(opacity = clamped)
+            DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER -> eraserConfig = eraserConfig.copy(opacity = clamped)
             DrawingTool.SMUDGE -> smudgeConfig = smudgeConfig.copy(opacity = clamped)
             else -> brushConfig = brushConfig.copy(opacity = clamped)
         }
     }
 
     fun updateBrushStreamline(streamline: Float) {
-        brushConfig = brushConfig.copy(streamlineOverride = streamline.coerceIn(0f, 0.9f))
+        val clamped = streamline.coerceIn(0f, 0.9f)
+        brushConfig = brushConfig.copy(
+            streamlineOverride = clamped,
+            preset = brushConfig.preset.copy(streamline = clamped)
+        )
     }
 
     fun updateBrushTiltEnabled(enabled: Boolean) {
         brushConfig = brushConfig.copy(tiltEnabled = enabled)
+    }
+
+    fun updateMixerWetness(wetness: Float) {
+        mixerWetness = wetness.coerceIn(0.15f, 0.95f)
+        brushEngine.mixerWetness = mixerWetness
+    }
+
+    fun captureHistorySnapshot() {
+        val doc = document ?: return
+        doc.captureHistorySnapshot()
+        brushEngine.historySnapshotBitmap = doc.historySnapshotBitmap
+        showHud("History Brush Snapshot Set")
+    }
+
+    fun straightenLayerFromRuler() {
+        val doc = document ?: return
+        val rm = rulerMeasurement ?: return
+        // Snap angle to nearest horizontal or vertical axis to straighten naturally
+        var deg = rm.angleDeg
+        if (deg > 45f) deg -= 90f
+        else if (deg < -45f) deg += 90f
+        doc.straightenActiveLayer(deg)
+        syncDocumentState()
+        scheduleAutosave()
+        showHud(String.format("Straightened Layer (%.1f°)", -deg))
+    }
+
+    // --- Custom Brush Studio (F5), Define Brush Preset, Image & .ABR Import ---
+
+    fun updateActiveBrushPreset(transform: (BrushPreset) -> BrushPreset) {
+        val updated = transform(brushConfig.preset)
+        brushConfig = brushConfig.copy(preset = updated, streamlineOverride = null)
+        // If editing an existing custom brush, persist live and invalidate its preview cache
+        if (updated.isCustom) {
+            customBrushes = customBrushes.map { if (it.id == updated.id) updated else it }
+            previewCache.remove(updated.id)?.let { if (!it.isRecycled) it.recycle() }
+            brushPreviewRevision++
+            storage.saveCustomBrushes(customBrushes)
+        }
+    }
+
+    fun resetActiveBrushPreset() {
+        val id = brushConfig.preset.id
+        val builtIn = BuiltInBrushes.all.firstOrNull { it.id == id }
+        if (builtIn != null) {
+            brushConfig = brushConfig.copy(
+                preset = builtIn,
+                size = builtIn.defaultSize,
+                opacity = builtIn.defaultOpacity,
+                streamlineOverride = null
+            )
+            showHud("Reset ${builtIn.name}")
+        }
+    }
+
+    fun saveCurrentAsCustomBrush(name: String) {
+        val cleanName = name.trim().ifEmpty { "Custom Brush ${customBrushes.size + 1}" }
+        val base = brushConfig.preset
+        val newId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
+        val saved = base.copy(
+            id = newId,
+            name = cleanName,
+            category = "Custom",
+            description = "Custom preset based on ${base.name}",
+            defaultSize = brushConfig.size,
+            defaultOpacity = brushConfig.opacity,
+            streamline = brushConfig.effectiveStreamline,
+            isCustom = true
+        )
+        customBrushes = listOf(saved) + customBrushes
+        storage.saveCustomBrushes(customBrushes)
+        brushConfig = brushConfig.copy(preset = saved, streamlineOverride = null)
+        brushPreviewRevision++
+        showHud("Saved Custom Brush \"$cleanName\"")
+    }
+
+    fun deleteCustomBrush(presetId: String) {
+        val target = customBrushes.firstOrNull { it.id == presetId } ?: return
+        customBrushes = customBrushes.filterNot { it.id == presetId }
+        storage.saveCustomBrushes(customBrushes)
+        storage.deleteBrushTipFile(target.customTipPath)
+        brushEngine.clearCustomTipCache(target.customTipPath)
+        previewCache.remove(presetId)?.let { if (!it.isRecycled) it.recycle() }
+        if (brushConfig.preset.id == presetId) {
+            selectBrushPreset(BuiltInBrushes.all[0])
+        }
+        brushPreviewRevision++
+        showHud("Deleted \"${target.name}\"")
+    }
+
+    fun defineBrushFromCanvas(name: String) {
+        val doc = document ?: return
+        viewModelScope.launch {
+            val srcBmp = doc.activeLayer.copyBitmap()
+            val selCopy = selectionManager.selectionPath?.let { android.graphics.Path(it) }
+            val result = withContext(Dispatchers.Default) {
+                val tip = BrushEngine.extractBrushTipBitmap(srcBmp, selCopy, targetSize = 160)
+                srcBmp.recycle()
+                tip
+            }
+            if (result == null) {
+                showHud("Active layer is empty — paint something first!")
+                return@launch
+            }
+            val cleanName = name.trim().ifEmpty { "Canvas Brush ${customBrushes.size + 1}" }
+            val id = "tip_${java.util.UUID.randomUUID().toString().take(8)}"
+            val tipPath = withContext(Dispatchers.IO) {
+                val p = storage.saveBrushTipBitmap(id, result)
+                result.recycle()
+                p
+            }
+            val preset = BrushPreset(
+                id = id,
+                name = cleanName,
+                category = "Custom",
+                description = "Sampled from canvas via Define Brush Preset",
+                kind = com.fincazerostudio.fzdraw.model.BrushKind.CUSTOM_SAMPLED,
+                defaultSize = 72f,
+                minSize = 4f,
+                maxSize = 380f,
+                defaultOpacity = 0.96f,
+                flow = 0.90f,
+                spacing = 0.16f,
+                streamline = 0.22f,
+                pressureSizeStrength = 0.72f,
+                pressureOpacityStrength = 0.28f,
+                customTipPath = tipPath,
+                isCustom = true
+            )
+            customBrushes = listOf(preset) + customBrushes
+            storage.saveCustomBrushes(customBrushes)
+            selectBrushPreset(preset)
+            brushPreviewRevision++
+            isRightInspectorOpen = true
+            inspectorTab = InspectorTab.BRUSHES
+            showHud("Defined Brush Preset \"$cleanName\"")
+        }
+    }
+
+    fun importImageAsBrushTip(uri: Uri) {
+        viewModelScope.launch {
+            showHud("Creating brush tip from image...")
+            val bmp = storage.decodeBitmapFromUri(uri, maxDim = 1024)
+            if (bmp == null) {
+                showHud("Could not read image")
+                return@launch
+            }
+            val tip = withContext(Dispatchers.Default) {
+                val t = BrushEngine.extractBrushTipBitmap(bmp, null, targetSize = 160)
+                bmp.recycle()
+                t
+            }
+            if (tip == null) {
+                showHud("Image had no detectable brush shape")
+                return@launch
+            }
+            val id = "imgtip_${java.util.UUID.randomUUID().toString().take(8)}"
+            val tipPath = withContext(Dispatchers.IO) {
+                val p = storage.saveBrushTipBitmap(id, tip)
+                tip.recycle()
+                p
+            }
+            val name = "Image Brush ${customBrushes.size + 1}"
+            val preset = BrushPreset(
+                id = id,
+                name = name,
+                category = "Custom",
+                description = "Imported custom image brush tip",
+                kind = com.fincazerostudio.fzdraw.model.BrushKind.CUSTOM_SAMPLED,
+                defaultSize = 80f,
+                minSize = 4f,
+                maxSize = 380f,
+                defaultOpacity = 0.94f,
+                flow = 0.88f,
+                spacing = 0.18f,
+                streamline = 0.20f,
+                pressureSizeStrength = 0.70f,
+                pressureOpacityStrength = 0.30f,
+                customTipPath = tipPath,
+                isCustom = true
+            )
+            customBrushes = listOf(preset) + customBrushes
+            storage.saveCustomBrushes(customBrushes)
+            selectBrushPreset(preset)
+            brushPreviewRevision++
+            showHud("Imported \"$name\"")
+        }
+    }
+
+    fun importAbrBrushes(uri: Uri) {
+        viewModelScope.launch {
+            showHud("Parsing Photoshop .ABR file...")
+            val res = storage.importAbrFromUri(uri)
+            res.onSuccess { imported ->
+                customBrushes = imported + customBrushes
+                storage.saveCustomBrushes(customBrushes)
+                imported.firstOrNull()?.let { selectBrushPreset(it) }
+                brushPreviewRevision++
+                isRightInspectorOpen = true
+                inspectorTab = InspectorTab.BRUSHES
+                showHud("Imported ${imported.size} brushes from .ABR!")
+            }.onFailure { err ->
+                showHud("ABR import: ${err.localizedMessage ?: "no sampled tips found"}")
+            }
+        }
     }
 
     // --- Foreground / Background Colors & Palettes ---
@@ -730,6 +961,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyQuickAutoContrast() = runQuickFilter("Auto Contrast") { bmp, sel ->
         ImageFiltersEngine.autoContrast(bmp, sel)
+    }
+
+    fun applyQuickSepia() = runQuickFilter("Sepia Tone") { bmp, sel ->
+        ImageFiltersEngine.sepiaTone(bmp, sel)
+    }
+
+    fun applyQuickGradientMap() {
+        val shadow = activeColor
+        val highlight = secondaryColor
+        runQuickFilter("Gradient Map") { bmp, sel ->
+            ImageFiltersEngine.gradientMap(bmp, shadow, highlight, sel)
+        }
     }
 
     private fun runQuickFilter(label: String, op: (Bitmap, android.graphics.Path?) -> Bitmap) {

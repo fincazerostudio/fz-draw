@@ -104,6 +104,8 @@ fun StudioScreen(viewModel: StudioViewModel) {
     var openMenu by remember { mutableStateOf(TopMenu.NONE) }
     var pendingTextPos by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var textInputValue by remember { mutableStateOf("") }
+    var showDefineBrushDialog by remember { mutableStateOf(false) }
+    var defineBrushName by remember { mutableStateOf("") }
 
     // ColorDrop drag from FG color square
     var colorDropActive by remember { mutableStateOf(false) }
@@ -117,6 +119,12 @@ fun StudioScreen(viewModel: StudioViewModel) {
     }
     val openPsdLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importPsdDocument(uri)
+    }
+    val importAbrLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importAbrBrushes(uri)
+    }
+    val importBrushImgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importImageAsBrushTip(uri)
     }
 
     val revision = viewModel.canvasRevision
@@ -168,6 +176,9 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 PsMenuItem("Place Embedded Photo...") { openMenu = TopMenu.NONE; placePhotoLauncher.launch(arrayOf("image/*")) }
                                 PsMenuItem("Open Layered .PSD...") { openMenu = TopMenu.NONE; openPsdLauncher.launch(arrayOf("*/*")) }
                                 HorizontalDivider(color = FzColors.Hairline)
+                                PsMenuItem("Import Photoshop .ABR Brushes...") { openMenu = TopMenu.NONE; importAbrLauncher.launch(arrayOf("*/*")) }
+                                PsMenuItem("Import Image as Brush Tip...") { openMenu = TopMenu.NONE; importBrushImgLauncher.launch(arrayOf("image/*")) }
+                                HorizontalDivider(color = FzColors.Hairline)
                                 PsMenuItem("Export As PNG") { openMenu = TopMenu.NONE; viewModel.exportImage(ExportImageFormat.PNG) }
                                 PsMenuItem("Export Transparent PNG") { openMenu = TopMenu.NONE; viewModel.exportImage(ExportImageFormat.PNG_TRANSPARENT) }
                                 PsMenuItem("Export As JPG") { openMenu = TopMenu.NONE; viewModel.exportImage(ExportImageFormat.JPG) }
@@ -191,6 +202,16 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 PsMenuItem("Fill...", "") { openMenu = TopMenu.NONE; viewModel.fillSelectionOrLayer() }
                                 PsMenuItem("Clear", "") { openMenu = TopMenu.NONE; viewModel.clearSelectionOrLayer() }
                                 HorizontalDivider(color = FzColors.Hairline)
+                                PsMenuItem("Define Brush Preset...", "Custom") {
+                                    openMenu = TopMenu.NONE
+                                    defineBrushName = "Canvas Brush ${viewModel.customBrushes.size + 1}"
+                                    showDefineBrushDialog = true
+                                }
+                                PsMenuItem("Set History Brush Snapshot", "Y") {
+                                    openMenu = TopMenu.NONE
+                                    viewModel.captureHistorySnapshot()
+                                }
+                                HorizontalDivider(color = FzColors.Hairline)
                                 PsMenuItem("Preferences...") { openMenu = TopMenu.NONE; viewModel.togglePopover(ActivePopover.ACTIONS) }
                             }
                         }
@@ -203,13 +224,15 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 onDismissRequest = { openMenu = TopMenu.NONE },
                                 modifier = Modifier.background(FzColors.PanelSurfaceElevated)
                             ) {
-                                PsMenuItem("Adjustments (Levels / HSL / Exposure)...") {
+                                PsMenuItem("Adjustments (Levels / HSL / Posterize)...") {
                                     openMenu = TopMenu.NONE
                                     viewModel.isRightInspectorOpen = true
                                     viewModel.inspectorTab = InspectorTab.ADJUST
                                 }
                                 PsMenuItem("Auto Tone / Contrast") { openMenu = TopMenu.NONE; viewModel.applyQuickAutoContrast() }
                                 PsMenuItem("Black & White (Desaturate)") { openMenu = TopMenu.NONE; viewModel.applyQuickDesaturate() }
+                                PsMenuItem("Sepia Tone") { openMenu = TopMenu.NONE; viewModel.applyQuickSepia() }
+                                PsMenuItem("Gradient Map (FG → BG)") { openMenu = TopMenu.NONE; viewModel.applyQuickGradientMap() }
                                 PsMenuItem("Invert Colors") { openMenu = TopMenu.NONE; viewModel.applyQuickInvert() }
                                 HorizontalDivider(color = FzColors.Hairline)
                                 PsMenuItem("Crop Canvas", "C") { openMenu = TopMenu.NONE; viewModel.selectTool(DrawingTool.CROP) }
@@ -455,6 +478,8 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                     pendingTextPos = cx to cy
                                 }
                                 onHudMessage = { msg -> viewModel.showHud(msg) }
+                                onPenPathCountChanged = { cnt -> viewModel.penPathCount = cnt }
+                                onRulerMeasured = { rm -> viewModel.rulerMeasurement = rm }
                                 canvasViewRef = this
                             }
                         },
@@ -617,7 +642,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                     }
 
                     Text(
-                        text = "${viewModel.activeTool.label} (${viewModel.activeTool.shortcut}) · v3.1 Offline",
+                        text = "${viewModel.activeTool.label} (${viewModel.activeTool.shortcut}) · v4.0 Offline",
                         color = FzColors.TextMuted,
                         fontSize = 10.sp
                     )
@@ -679,6 +704,43 @@ fun StudioScreen(viewModel: StudioViewModel) {
             }
         )
     }
+
+    // Define Brush Preset Dialog (Edit -> Define Brush Preset...)
+    if (showDefineBrushDialog) {
+        AlertDialog(
+            onDismissRequest = { showDefineBrushDialog = false },
+            containerColor = FzColors.PanelSurfaceElevated,
+            title = { Text("Define Brush Preset", color = FzColors.TextPrimary, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Captures your active layer (or active selection) as a new custom brush tip!",
+                        color = FzColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = defineBrushName,
+                        onValueChange = { defineBrushName = it },
+                        label = { Text("Brush Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.defineBrushFromCanvas(defineBrushName)
+                        showDefineBrushDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = FzColors.AccentSky, contentColor = Color.White)
+                ) { Text("Create Brush", fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDefineBrushDialog = false }) { Text("Cancel", color = FzColors.TextSecondary) }
+            }
+        )
+    }
 }
 
 @Composable
@@ -724,12 +786,16 @@ private fun ToolOptionsBar(
         }
 
         when (viewModel.activeTool) {
-            DrawingTool.BRUSH, DrawingTool.ERASER, DrawingTool.SMUDGE,
+            DrawingTool.BRUSH, DrawingTool.PIXEL_PENCIL, DrawingTool.COLOR_REPLACEMENT,
+            DrawingTool.MIXER_BRUSH, DrawingTool.HISTORY_BRUSH,
+            DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER, DrawingTool.SMUDGE,
             DrawingTool.CLONE_STAMP, DrawingTool.SPOT_HEAL,
             DrawingTool.DODGE, DrawingTool.BURN, DrawingTool.SPONGE,
             DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH -> {
-                // Quick Brush Tip dropdown right in the Options Bar
-                if (viewModel.activeTool == DrawingTool.BRUSH || viewModel.activeTool == DrawingTool.ERASER) {
+                // Quick Brush Tip dropdown right in the Options Bar (includes all custom + 18 built-in brushes!)
+                if (viewModel.activeTool == DrawingTool.BRUSH || viewModel.activeTool == DrawingTool.ERASER ||
+                    viewModel.activeTool == DrawingTool.MIXER_BRUSH
+                ) {
                     Box {
                         OptionPill("${activeConfig.preset.name} ▾") { brushDropdownOpen = true }
                         DropdownMenu(
@@ -737,14 +803,25 @@ private fun ToolOptionsBar(
                             onDismissRequest = { brushDropdownOpen = false },
                             modifier = Modifier.background(FzColors.PanelSurfaceElevated)
                         ) {
-                            BuiltInBrushes.all.forEach { preset ->
+                            viewModel.allBrushes.forEach { preset ->
                                 DropdownMenuItem(
                                     text = {
-                                        Text(
-                                            preset.name,
-                                            color = if (activeConfig.preset.id == preset.id) FzColors.AccentSky else FzColors.TextPrimary,
-                                            fontSize = 12.sp
-                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                preset.name,
+                                                color = if (activeConfig.preset.id == preset.id) FzColors.AccentSky else FzColors.TextPrimary,
+                                                fontSize = 12.sp
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Text(
+                                                preset.category,
+                                                color = if (preset.isCustom) FzColors.AccentAmber else FzColors.TextMuted,
+                                                fontSize = 10.sp
+                                            )
+                                        }
                                     },
                                     onClick = {
                                         viewModel.selectBrushPreset(preset)
@@ -753,6 +830,10 @@ private fun ToolOptionsBar(
                                 )
                             }
                         }
+                    }
+                    OptionPill("F5 Studio", accent = FzColors.AccentAmber) {
+                        viewModel.isRightInspectorOpen = true
+                        viewModel.inspectorTab = InspectorTab.BRUSHES
                     }
                 }
 
@@ -764,6 +845,30 @@ private fun ToolOptionsBar(
                     ) {
                         viewModel.isPickingCloneSource = !viewModel.isPickingCloneSource
                     }
+                }
+
+                if (viewModel.activeTool == DrawingTool.HISTORY_BRUSH) {
+                    OptionPill("Set Snapshot", selected = true, accent = FzColors.AccentAmber) {
+                        viewModel.captureHistorySnapshot()
+                    }
+                }
+
+                if (viewModel.activeTool == DrawingTool.MIXER_BRUSH) {
+                    CompactOptionSlider(
+                        label = "Wet ${(viewModel.mixerWetness * 100f).roundToInt()}%",
+                        value = viewModel.mixerWetness,
+                        range = 0.15f..0.95f,
+                        onValueChange = { viewModel.updateMixerWetness(it) }
+                    )
+                }
+
+                if (viewModel.activeTool == DrawingTool.BACKGROUND_ERASER) {
+                    CompactOptionSlider(
+                        label = "Tol ${(viewModel.preferences.colorDropThreshold * 100f).roundToInt()}%",
+                        value = viewModel.preferences.colorDropThreshold,
+                        range = 0.03f..0.65f,
+                        onValueChange = { v -> viewModel.updatePreferences { it.copy(colorDropThreshold = v) } }
+                    )
                 }
 
                 if (viewModel.activeTool == DrawingTool.SPONGE) {
@@ -805,11 +910,19 @@ private fun ToolOptionsBar(
             }
 
             DrawingTool.MARQUEE_RECT, DrawingTool.MARQUEE_ELLIPSE, DrawingTool.LASSO,
-            DrawingTool.POLY_LASSO, DrawingTool.MAGIC_WAND -> {
+            DrawingTool.POLY_LASSO, DrawingTool.SELECTION_BRUSH, DrawingTool.MAGIC_WAND -> {
                 SelectionCombineMode.entries.forEach { m ->
                     OptionPill(m.label, selected = viewModel.selectionCombineMode == m) {
                         viewModel.selectionCombineMode = m
                     }
+                }
+                if (viewModel.activeTool == DrawingTool.SELECTION_BRUSH) {
+                    CompactOptionSlider(
+                        label = "Size ${activeConfig.size.roundToInt()}px",
+                        value = activeConfig.size,
+                        range = 8f..280f,
+                        onValueChange = { viewModel.updateBrushSize(it) }
+                    )
                 }
                 if (viewModel.activeTool == DrawingTool.POLY_LASSO) {
                     OptionPill("Close Polygon", selected = true, accent = FzColors.Success) {
@@ -830,6 +943,54 @@ private fun ToolOptionsBar(
                     OptionPill("Add Mask") { viewModel.addLayerMask() }
                     OptionPill("Clear") { viewModel.clearSelectionOrLayer() }
                     OptionPill("Deselect", accent = FzColors.AccentAmber) { viewModel.deselect() }
+                }
+            }
+
+            DrawingTool.MAGIC_ERASER -> {
+                CompactOptionSlider(
+                    label = "Tolerance ${(viewModel.preferences.colorDropThreshold * 100f).roundToInt()}%",
+                    value = viewModel.preferences.colorDropThreshold,
+                    range = 0.02f..0.70f,
+                    onValueChange = { v -> viewModel.updatePreferences { it.copy(colorDropThreshold = v) } }
+                )
+                Text("Tap any region to erase matching pixels to transparent", color = FzColors.TextMuted, fontSize = 11.sp)
+            }
+
+            DrawingTool.PEN -> {
+                Text(
+                    if (viewModel.penPathCount == 0) "Tap for corners · Drag for Bezier curves"
+                    else "${viewModel.penPathCount} points",
+                    color = FzColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+                OptionPill("Make Selection", selected = viewModel.penPathCount >= 3, accent = FzColors.AccentSky) {
+                    canvasViewRef?.makeSelectionFromPenPath()
+                }
+                OptionPill("Stroke Path", selected = viewModel.penPathCount >= 2) {
+                    canvasViewRef?.strokePenPath(viewModel.brushConfig.size)
+                }
+                OptionPill("Fill Shape", selected = viewModel.penPathCount >= 3) {
+                    canvasViewRef?.fillPenPath()
+                }
+                OptionPill("Undo Pt") { canvasViewRef?.undoLastPenPoint() }
+                OptionPill("Clear", accent = FzColors.Danger) { canvasViewRef?.clearPenPath() }
+            }
+
+            DrawingTool.RULER -> {
+                val rm = viewModel.rulerMeasurement
+                if (rm != null) {
+                    Text(
+                        text = String.format("L: %.0f px   Angle: %.1f°", rm.distancePx, rm.angleDeg),
+                        color = FzColors.TextPrimary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    OptionPill("Straighten Layer", selected = true, accent = FzColors.Success) {
+                        viewModel.straightenLayerFromRuler()
+                    }
+                    OptionPill("Clear") { canvasViewRef?.clearRuler() }
+                } else {
+                    Text("Drag along any horizon or edge to measure & straighten", color = FzColors.TextMuted, fontSize = 11.sp)
                 }
             }
 
@@ -878,6 +1039,14 @@ private fun ToolOptionsBar(
                     OptionPill(k.label, selected = viewModel.shapeConfig.kind == k) {
                         viewModel.shapeConfig = viewModel.shapeConfig.copy(kind = k)
                     }
+                }
+                if (viewModel.shapeConfig.kind == ShapeKind.POLYGON || viewModel.shapeConfig.kind == ShapeKind.STAR) {
+                    CompactOptionSlider(
+                        label = "Sides ${viewModel.shapeConfig.polygonSides}",
+                        value = viewModel.shapeConfig.polygonSides.toFloat(),
+                        range = 3f..12f,
+                        onValueChange = { s -> viewModel.shapeConfig = viewModel.shapeConfig.copy(polygonSides = s.roundToInt().coerceIn(3, 12)) }
+                    )
                 }
                 OptionPill("Fill", selected = viewModel.shapeConfig.fillEnabled) {
                     viewModel.shapeConfig = viewModel.shapeConfig.copy(fillEnabled = !viewModel.shapeConfig.fillEnabled)
@@ -949,6 +1118,11 @@ private fun ToolOptionsBar(
                 Text("Drag canvas to pan", color = FzColors.TextMuted, fontSize = 11.sp)
                 OptionPill("Fit Screen") { canvasViewRef?.resetRotationAndFit() }
                 OptionPill("100%") { canvasViewRef?.zoomTo100Percent() }
+            }
+
+            DrawingTool.ROTATE_VIEW -> {
+                Text("Drag around canvas to smoothly rotate view", color = FzColors.TextMuted, fontSize = 11.sp)
+                OptionPill("Reset 0° / Fit") { canvasViewRef?.resetRotationAndFit() }
             }
 
             DrawingTool.ZOOM -> {

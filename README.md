@@ -1,23 +1,29 @@
 # FZ Draw
 
-A **100% offline, zero-ads, zero-tracking, zero-paywall** Photoshop / PhotoCraft-style image editor & 90 Hz stylus drawing studio built natively for Android tablets — tailored for the **Lenovo Idea Tab (11" 2.5K 90 Hz, Android 15)** and **Lenovo Tab Pen (4,096 pressure levels + tilt)**.
+A **100% offline, zero-ads, zero-tracking, zero-paywall** Adobe Photoshop & PhotoCraft-style image editor and 90 Hz stylus drawing studio built natively for Android tablets — tailored for the **Lenovo Idea Tab (11" 2.5K 90 Hz, Android 15)** and **Lenovo Tab Pen (4,096 pressure levels + tilt)**.
 
 ## Offline & Privacy Guarantee
 
 - **Zero `INTERNET` permission** in `AndroidManifest.xml` — enforced by the Android OS.
-- **Zero subscriptions, paywalls, accounts, or ads** — every tool, filter, mask, blend mode, and `.PSD` export is unlocked locally.
-- **100% local files** — artworks autosave on-device, photos/PSDs open through Android's zero-permission document picker, images export to `Pictures/FZ Draw`, and layered `.PSD`s export to `Downloads/FZ Draw`.
+- **Zero subscriptions, paywalls, accounts, or ads** — every tool, custom brush, `.ABR` importer, filter, mask, blend mode, and `.PSD` export runs 100% locally.
+- **100% local files** — artworks and custom brushes autosave on-device, photos/PSDs/`.ABR` files open through Android's zero-permission document picker, images export to `Pictures/FZ Draw`, and layered `.PSD`s export to `Downloads/FZ Draw`.
 
-## Photoshop / PhotoCraft Tablet Workstation (v2.0.0)
+## Photoshop & PhotoCraft Tablet Workstation (v4.0.0)
 
-- **Tablet Workstation Layout:** Slim **Top Menu Bar** (`File`, `Edit`, `Image`, `Guides`, `Prefs`), dynamic **Contextual Tool Options Bar**, **Left Vertical Tool Dock** (14 tools + overlapping Foreground/Background color swatches + ColorDrop drag), and a collapsible **Docked Right Inspector Panel** (`Layers`, `Adjust`, `Color`, `Brushes`, `History`).
-- **Selections & Marching Ants:** Rectangular Marquee, Elliptical Marquee, Freehand Lasso, and tolerance-based **Magic Wand** with Add/Subtract/New modes, Invert, Select All, Clear, Fill, Layer Mask from Selection, and **Layer via Copy**.
-- **Interactive Move & Free Transform:** Drag layers or floated selections with 4-corner scale handles, top rotation handle, and +/-15° / ±10% nudges.
-- **Non-Destructive Layer Masks & Live `fx` Layer Styles:** Add grayscale Layer Masks (paint Black to conceal, White to reveal; Invert/Toggle/Delete), Clipping Masks, Alpha Lock, 16 PSD blend modes, and live **Drop Shadow**, **Stroke Outline**, and **Outer Glow**.
-- **Live Adjustments & Filters:** Real-time preview of **Brightness, Contrast, Exposure, Black/White/Gamma Levels, Hue/Saturation/Lightness, Warmth, Tint, Gaussian Blur (StackBlur), Unsharp Mask Sharpen, Vignette, Film Grain**, plus 1-tap **Auto Tone**, **B&W**, and **Invert**.
-- **Design & Photo Tools:** **Crop Canvas** (Rule-of-Thirds overlay + Free/1:1/16:10/16:9/4:3 ratios), **Linear & Radial Gradients**, **Shapes** (Rect, Rounded, Ellipse, Line, Arrow), **Type / Text Layers**, **Paint Bucket**, and **Eyedropper Loupe**.
-- **90 Hz Pressure & Tilt Brushes:** 8 procedural brushes (*6B Pencil*, *Studio Ink*, *Technical Fineliner*, *Soft Airbrush*, *Round Acrylic*, *Watercolor Wash*, *Calligraphy Nib*, *Chisel Marker*) + Smudge + Matching Eraser, StreamLine smoothing, hover cursor, hardware palm rejection, QuickShape, and 2D/Symmetry guides.
-- **Photo & Layered `.PSD` Support:** Open photos from your tablet as a new canvas or place as a new layer; open and export **layered Adobe `.PSD`** files compatible with Photoshop, PhotoCraft, GIMP, and Krita, alongside PNG, Transparent PNG, JPG, and WebP.
+- **Authentic Adobe Photoshop Dark CC Workspace:** Full `File · Edit · Image · Layer · Select · Filter · View · Window` menu bar, contextual Tool Options Bar, collapsible 2-col/1-col **Left Toolbar** (18 tool slots / 34 tools with corner flyout triangles `◢`, FG/BG color squares, `X`/`D`, ColorDrop, Quick Mask `Q`), docked Right Panels (`Layers`, `Adjust`, `Color`, `Brushes`, `History`), and Bottom Status Bar.
+- **34 Photoshop & PhotoCraft Tools:**
+  - **Paint (`B`):** Brush Tool, **Pixel Pencil** (hard aliased pixel art), **Color Replacement Brush** (repaints hue/sat while preserving luminance/texture), **Mixer Brush** (live wet pigment pickup & blending).
+  - **Retouch & History (`J`/`S`/`Y`/`R`/`O`):** Spot Healing Brush, Clone Stamp (moving source reticle), **History Brush (`Y`)** with custom snapshot, Blur, Sharpen, Smudge, Dodge, Burn, Sponge.
+  - **Erasers (`E`):** Eraser, **Background Eraser** (tolerance-matched edge-preserving erase), **Magic Eraser** (1-tap flood erase to transparency).
+  - **Selections (`M`/`L`/`W`/`Q`):** Rectangular & Elliptical Marquee, Lasso, Polygonal Lasso, **Selection Brush** (paint-to-select in Add/Sub/New), Magic Wand, and Quick Mask (`Q`).
+  - **Vector, Design & Measure (`P`/`T`/`U`/`G`/`I`):** **Pen Tool (`P`)** with cubic Bezier handles (`Make Selection`, `Stroke Path`, `Fill Shape`), Horizontal Type, **Shapes (`U`)** (Rect, Rounded, Ellipse, **Triangle**, **Polygon 3–12 sides**, **Star**, Line, Arrow), Linear & Radial Gradients, Paint Bucket, Eyedropper Loupe, and **Ruler Tool (`I`)** with 1-tap **Straighten Layer**.
+  - **Navigation & Transform (`V`/`C`/`H`/`R`/`Z`):** Move / Free Transform, Crop (Rule-of-Thirds + aspect presets), Hand, **Rotate View Tool**, and Scrubby Zoom.
+- **Custom Brush Studio (F5) & 18 Built-in Brushes:**
+  - 18 built-in brushes across *General, Dry Media, Inking, Airbrushing, Wet Media, Texture & FX,* and *Special* (including *Charcoal Stick, Soft Pastel Chalk, Flat Bristle, Oil Impasto, Splatter Spray, Foliage & Leaves, Cloud & Smoke,* and *Hair / Rake*).
+  - Full live **Brush Studio (F5)** with real-time stroke preview: Tip Shape (Hardness, Spacing, Roundness, Angle, Follow Stroke, Flip X/Y), Shape Dynamics (Pressure Size, Size/Angle/Roundness Jitter), Scattering (Scatter + 1–6× Dab Count), Color Dynamics (FG/BG Mix, Hue/Sat/Brightness Jitter), Transfer (Flow, Pressure Opacity, StreamLine, Pen Tilt).
+  - **Custom Brush Creation & Importers:** `Edit → Define Brush Preset…` (turn any layer or selection into a brush tip!), **Import Image as Brush Tip** (PNG/JPG), and a pure-Kotlin offline **Photoshop `.ABR` Brush Importer** (v1/v2 & v6–v10).
+- **Non-Destructive Layer Masks, Live `fx` Styles & Filters:** Grayscale Layer Masks, Clipping Masks, Alpha Lock, 16 PSD blend modes, live `fx` (**Drop Shadow, Stroke Outline, Outer Glow, Inner Shadow, Color Overlay**), real-time Adjustments (**Brightness, Contrast, Exposure, Levels, HSL, Warmth, Tint, StackBlur, Sharpen, Vignette, Film Grain, Posterize**), and 1-tap **Auto Tone, B&W, Sepia, Gradient Map (FG→BG),** and **Invert**.
+- **Layered `.PSD` + Image Export:** Open & export layered `.PSD` files alongside PNG, Transparent PNG, JPG, and WebP.
 
 ## Gestures
 
@@ -32,5 +38,5 @@ A **100% offline, zero-ads, zero-tracking, zero-paywall** Photoshop / PhotoCraft
 
 ## Installing on Your Lenovo Idea Tab
 
-1. Download **`FZ-Draw-v3.1.0.apk`** from the **Releases** tab (or [`dist/FZ-Draw-v3.1.0.apk`](dist/FZ-Draw-v3.1.0.apk)).
+1. Download **`FZ-Draw-v4.0.0.apk`** from the **Releases** tab (or [`dist/FZ-Draw-v4.0.0.apk`](dist/FZ-Draw-v4.0.0.apk)).
 2. Tap the APK in your tablet's **Files** app and tap **Install** (enable *Install unknown apps* once if prompted).

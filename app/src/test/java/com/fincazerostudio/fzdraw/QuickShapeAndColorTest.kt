@@ -72,14 +72,58 @@ class QuickShapeAndColorTest {
     }
 
     @Test
-    fun builtInBrushesAreConfigured() {
-        assertEquals(10, BuiltInBrushes.all.size)
+    fun builtInBrushesAndToolsAreConfigured() {
+        assertEquals(18, BuiltInBrushes.all.size)
         BuiltInBrushes.all.forEach { preset ->
             assertNotNull(preset.id)
             assertTrue(preset.defaultSize in preset.minSize..preset.maxSize)
             assertTrue(preset.spacing > 0f)
+            assertTrue(preset.flow in 0.05f..1f)
+            assertTrue(preset.scatterCount in 1..6)
         }
-        assertEquals(16, com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots.all.size)
+        val slots = com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots.all
+        assertEquals(18, slots.size)
+        val totalTools = slots.sumOf { it.tools.size }
+        assertEquals(34, totalTools)
+        assertEquals(com.fincazerostudio.fzdraw.model.DrawingTool.entries.size, totalTools)
+    }
+
+    @Test
+    fun abrParserParsesSampledBrushV1() {
+        // Synthesize a valid Photoshop ABR v1 sampled 4x4 uncompressed brush binary
+        val baos = java.io.ByteArrayOutputStream()
+        fun writeU16(v: Int) { baos.write((v ushr 8) and 0xFF); baos.write(v and 0xFF) }
+        fun writeS32(v: Int) {
+            baos.write((v ushr 24) and 0xFF); baos.write((v ushr 16) and 0xFF)
+            baos.write((v ushr 8) and 0xFF); baos.write(v and 0xFF)
+        }
+        writeU16(1) // version = 1
+        writeU16(1) // count = 1
+        writeU16(2) // brushType = 2 (sampled)
+        val w = 4; val h = 4
+        val brushBody = java.io.ByteArrayOutputStream().apply {
+            repeat(4) { write(0) } // misc
+            write(0); write(25) // spacing
+            write(1) // antialias
+            repeat(8) { write(0) } // short bounds
+            // int bounds: top=0, left=0, bottom=4, right=4
+            write(0); write(0); write(0); write(0)
+            write(0); write(0); write(0); write(0)
+            write(0); write(0); write(0); write(h)
+            write(0); write(0); write(0); write(w)
+            write(0); write(8) // depth = 8
+            write(0) // compression = 0 (raw)
+            for (i in 0 until w * h) write(200)
+        }.toByteArray()
+        writeS32(brushBody.size)
+        baos.write(brushBody)
+
+        val parsed = com.fincazerostudio.fzdraw.engine.AbrParser.parseAbrBytes(baos.toByteArray())
+        assertEquals(1, parsed.size)
+        assertEquals(4, parsed[0].width)
+        assertEquals(4, parsed[0].height)
+        assertEquals(16, parsed[0].alphaBytes.size)
+        assertEquals(200, parsed[0].alphaBytes[0].toInt() and 0xFF)
     }
 
     @Test

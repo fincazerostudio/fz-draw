@@ -27,6 +27,8 @@ import com.fincazerostudio.fzdraw.model.ActiveBrushConfig
 import com.fincazerostudio.fzdraw.model.DrawingGuideMode
 import com.fincazerostudio.fzdraw.model.DrawingTool
 import com.fincazerostudio.fzdraw.model.GradientToolConfig
+import com.fincazerostudio.fzdraw.model.PenAnchorPoint
+import com.fincazerostudio.fzdraw.model.RulerMeasurement
 import com.fincazerostudio.fzdraw.model.SelectionCombineMode
 import com.fincazerostudio.fzdraw.model.ShapeKind
 import com.fincazerostudio.fzdraw.model.ShapeToolConfig
@@ -42,7 +44,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Hardware-accelerated 90 Hz Adobe Photoshop + Stylus tablet canvas view.
+ * Hardware-accelerated 90 Hz Adobe Photoshop + PhotoCraft Stylus tablet canvas view.
  */
 class DrawingCanvasView @JvmOverloads constructor(
     context: Context,
@@ -57,6 +59,10 @@ class DrawingCanvasView @JvmOverloads constructor(
                 hasInitializedViewport = false
                 cancelInteractiveTransform(invalidateNow = false)
                 polyLassoPoints.clear()
+                penPoints.clear()
+                activeRuler = null
+                onPenPathCountChanged?.invoke(0)
+                onRulerMeasured?.invoke(null)
                 resetCropRectToFull(value)
                 if (width > 0 && height > 0) fitToScreen()
             }
@@ -73,6 +79,10 @@ class DrawingCanvasView @JvmOverloads constructor(
                 }
                 if (field == DrawingTool.POLY_LASSO) {
                     polyLassoPoints.clear()
+                }
+                if (field == DrawingTool.RULER) {
+                    activeRuler = null
+                    onRulerMeasured?.invoke(null)
                 }
                 field = value
                 if (value == DrawingTool.CROP) {
@@ -109,6 +119,8 @@ class DrawingCanvasView @JvmOverloads constructor(
     var onColorSampled: ((Int) -> Unit)? = null
     var onTextPlacementRequested: ((Float, Float) -> Unit)? = null
     var onHudMessage: ((String) -> Unit)? = null
+    var onPenPathCountChanged: ((Int) -> Unit)? = null
+    var onRulerMeasured: ((RulerMeasurement?) -> Unit)? = null
 
     private val viewMatrix = Matrix()
     private val inverseMatrix = Matrix()
@@ -124,8 +136,9 @@ class DrawingCanvasView @JvmOverloads constructor(
     private var quickShapeSnapped = false
     private var lastStationaryCheckX = 0f
     private var lastStationaryCheckY = 0f
+    private var selectionBrushBitmap: Bitmap? = null
 
-    // Generic drag tools (Marquee, Lasso, Shape, Gradient, Hand, Scrubby Zoom)
+    // Generic drag tools (Marquee, Lasso, Shape, Gradient, Hand, Rotate View, Scrubby Zoom, Ruler)
     private var isDraggingTool = false
     private var dragToolPointerId = MotionEvent.INVALID_POINTER_ID
     private var dragStartX = 0f
@@ -134,11 +147,19 @@ class DrawingCanvasView @JvmOverloads constructor(
     private var dragCurrY = 0f
     private var handPrevScreenX = 0f
     private var handPrevScreenY = 0f
+    private var rotateViewPrevAngle = 0f
     private var zoomStartScreenX = 0f
     private var zoomStartScreenY = 0f
     private var zoomScrubbed = false
     private val lassoPoints = ArrayList<Pair<Float, Float>>(128)
     private val polyLassoPoints = ArrayList<Pair<Float, Float>>(32)
+
+    // Pen Tool (P) Bezier anchor points
+    private val penPoints = ArrayList<PenAnchorPoint>(32)
+    private var isDraggingPenHandle = false
+
+    // Ruler Tool (I) live measurement
+    private var activeRuler: RulerMeasurement? = null
 
     // Interactive Move / Free Transform state
     var isTransformPending: Boolean = false
@@ -384,6 +405,88 @@ class DrawingCanvasView @JvmOverloads constructor(
         }
     }
 
+    // --- Pen Tool (P) Bezier Path Helpers ---
+
+    fun buildPenPath(closePath: Boolean): Path {
+        val p = Path()
+        if (penPoints.isEmpty()) return p
+        p.moveTo(penPoints[0].x, penPoints[0].y)
+        for (i in 1 until penPoints.size) {
+            val prev = penPoints[i - 1]
+            val curr = penPoints[i]
+            p.cubicTo(prev.outHandleX, prev.outHandleY, curr.inHandleX, curr.inHandleY, curr.x, curr.y)
+        }
+        if (closePath && penPoints.size >= 3) {
+            val last = penPoints.last()
+            val first = penPoints.first()
+            p.cubicTo(last.outHandleX, last.outHandleY, first.inHandleX, first.inHandleY, first.x, first.y)
+            p.close()
+        }
+        return p
+    }
+
+    fun undoLastPenPoint() {
+        if (penPoints.isNotEmpty()) {
+            penPoints.removeAt(penPoints.lastIndex)
+            onPenPathCountChanged?.invoke(penPoints.size)
+            invalidate()
+        }
+    }
+
+    fun clearPenPath() {
+        penPoints.clear()
+        onPenPathCountChanged?.invoke(0)
+        invalidate()
+    }
+
+    fun makeSelectionFromPenPath() {
+        val doc = document ?: return
+        if (penPoints.size < 3) {
+            onHudMessage?.invoke("Place at least 3 Pen anchor points")
+            return
+        }
+        val path = buildPenPath(closePath = true)
+        selectionManager.applyPath(path, selectionCombineMode, doc.width, doc.height)
+        penPoints.clear()
+        onPenPathCountChanged?.invoke(0)
+        ensureAntsTicker()
+        onSelectionChanged?.invoke()
+        onHudMessage?.invoke("Pen Path → Selection")
+        invalidate()
+    }
+
+    fun strokePenPath(strokeWidthPx: Float) {
+        val doc = document ?: return
+        if (penPoints.size < 2) {
+            onHudMessage?.invoke("Place at least 2 Pen anchor points")
+            return
+        }
+        val path = buildPenPath(closePath = false)
+        doc.strokeVectorPath(path, activeColor, strokeWidthPx, selectionManager.selectionPath)
+        onDocumentMutated?.invoke()
+        onHudMessage?.invoke("Stroked Pen Path")
+        invalidate()
+    }
+
+    fun fillPenPath() {
+        val doc = document ?: return
+        if (penPoints.size < 3) {
+            onHudMessage?.invoke("Place at least 3 Pen anchor points")
+            return
+        }
+        val path = buildPenPath(closePath = true)
+        doc.fillVectorPath(path, activeColor, selectionManager.selectionPath)
+        onDocumentMutated?.invoke()
+        onHudMessage?.invoke("Filled Pen Path")
+        invalidate()
+    }
+
+    fun clearRuler() {
+        activeRuler = null
+        onRulerMeasured?.invoke(null)
+        invalidate()
+    }
+
     fun performColorDropAtScreenPos(screenX: Float, screenY: Float, color: Int): Boolean {
         val doc = document ?: return false
         val (cx, cy) = screenToCanvas(screenX, screenY)
@@ -552,6 +655,12 @@ class DrawingCanvasView @JvmOverloads constructor(
                         handPrevScreenY = event.y
                         return true
                     }
+                    DrawingTool.ROTATE_VIEW -> {
+                        isDraggingTool = true
+                        dragToolPointerId = pointerId
+                        rotateViewPrevAngle = atan2(event.y - height * 0.5f, event.x - width * 0.5f)
+                        return true
+                    }
                     DrawingTool.ZOOM -> {
                         isDraggingTool = true
                         dragToolPointerId = pointerId
@@ -582,6 +691,21 @@ class DrawingCanvasView @JvmOverloads constructor(
                         }
                         return true
                     }
+                    DrawingTool.MAGIC_ERASER -> {
+                        if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
+                            if (doc.magicEraseAt(
+                                    cx.roundToInt(), cy.roundToInt(),
+                                    preferences.colorDropThreshold,
+                                    selectionManager.selectionPath
+                                )
+                            ) {
+                                onDocumentMutated?.invoke()
+                                onHudMessage?.invoke("Magic Erased Region")
+                                invalidate()
+                            }
+                        }
+                        return true
+                    }
                     DrawingTool.MAGIC_WAND -> {
                         if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
                             val ok = selectionManager.applyMagicWand(
@@ -605,6 +729,31 @@ class DrawingCanvasView @JvmOverloads constructor(
                             }
                         }
                         polyLassoPoints.add(cx to cy)
+                        invalidate()
+                        return true
+                    }
+                    DrawingTool.PEN -> {
+                        val hitR = 26f / getCurrentScale()
+                        if (penPoints.size >= 3) {
+                            val first = penPoints.first()
+                            if (hypot(cx - first.x, cy - first.y) < hitR) {
+                                makeSelectionFromPenPath()
+                                return true
+                            }
+                        }
+                        penPoints.add(PenAnchorPoint(cx, cy))
+                        isDraggingPenHandle = true
+                        dragToolPointerId = pointerId
+                        onPenPathCountChanged?.invoke(penPoints.size)
+                        invalidate()
+                        return true
+                    }
+                    DrawingTool.RULER -> {
+                        isDraggingTool = true
+                        dragToolPointerId = pointerId
+                        dragStartX = cx; dragStartY = cy; dragCurrX = cx; dragCurrY = cy
+                        activeRuler = RulerMeasurement(cx, cy, cx, cy, 0f, 0f)
+                        onRulerMeasured?.invoke(activeRuler)
                         invalidate()
                         return true
                     }
@@ -638,7 +787,7 @@ class DrawingCanvasView @JvmOverloads constructor(
                         }
                         val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
                         val isMouse = toolType == MotionEvent.TOOL_TYPE_MOUSE
-                        if (isStylus || isMouse || !preferences.stylusOnlyDrawing) {
+                        if (isStylus || isMouse || !preferences.stylusOnlyDrawing || activeTool == DrawingTool.SELECTION_BRUSH) {
                             startStroke(event, actionIndex, pointerId, toolType, doc)
                         } else {
                             eyedropperScreenX = event.x; eyedropperScreenY = event.y
@@ -666,13 +815,14 @@ class DrawingCanvasView @JvmOverloads constructor(
                         abortCurrentStroke(doc)
                     }
                 }
+                if (isDraggingPenHandle && (event.eventTime - gestureDownTimeMs) < 140L) isDraggingPenHandle = false
                 if (isDraggingTool && (event.eventTime - gestureDownTimeMs) < 160L) {
                     isDraggingTool = false; lassoPoints.clear()
                 }
                 if (transformDragMode != 0 && (event.eventTime - gestureDownTimeMs) < 140L) transformDragMode = 0
                 if (cropDragHandle != 0 && (event.eventTime - gestureDownTimeMs) < 140L) cropDragHandle = 0
 
-                if (!isDrawingStroke && !isEyedropperActive && !isDraggingTool && transformDragMode == 0 && cropDragHandle == 0 && event.pointerCount == 2) {
+                if (!isDrawingStroke && !isEyedropperActive && !isDraggingTool && !isDraggingPenHandle && transformDragMode == 0 && cropDragHandle == 0 && event.pointerCount == 2) {
                     beginTwoFingerNavigation(event)
                 }
                 return true
@@ -695,6 +845,24 @@ class DrawingCanvasView @JvmOverloads constructor(
                 if (isEyedropperActive) {
                     val idx = event.findPointerIndex(eyedropperPointerId)
                     if (idx >= 0) updateEyedropper(event.getX(idx), event.getY(idx), doc)
+                    return true
+                }
+                if (isDraggingPenHandle && penPoints.isNotEmpty()) {
+                    val idx = event.findPointerIndex(dragToolPointerId)
+                    if (idx >= 0) {
+                        val (cx, cy) = screenToCanvas(event.getX(idx), event.getY(idx))
+                        val lastIdx = penPoints.lastIndex
+                        val pt = penPoints[lastIdx]
+                        val dx = cx - pt.x
+                        val dy = cy - pt.y
+                        penPoints[lastIdx] = pt.copy(
+                            outHandleX = pt.x + dx,
+                            outHandleY = pt.y + dy,
+                            inHandleX = pt.x - dx,
+                            inHandleY = pt.y - dy
+                        )
+                        invalidate()
+                    }
                     return true
                 }
                 if (transformDragMode != 0) {
@@ -723,6 +891,15 @@ class DrawingCanvasView @JvmOverloads constructor(
                                 handPrevScreenX = sx; handPrevScreenY = sy
                                 invalidate()
                             }
+                            DrawingTool.ROTATE_VIEW -> {
+                                val ang = atan2(sy - height * 0.5f, sx - width * 0.5f)
+                                var dDeg = Math.toDegrees((ang - rotateViewPrevAngle).toDouble()).toFloat()
+                                if (dDeg > 180f) dDeg -= 360f
+                                if (dDeg < -180f) dDeg += 360f
+                                viewMatrix.postRotate(dDeg, width * 0.5f, height * 0.5f)
+                                rotateViewPrevAngle = ang
+                                invalidate()
+                            }
                             DrawingTool.ZOOM -> {
                                 val dx = sx - handPrevScreenX
                                 if (abs(sx - zoomStartScreenX) > 10f) zoomScrubbed = true
@@ -735,6 +912,17 @@ class DrawingCanvasView @JvmOverloads constructor(
                                     notifyZoomChanged()
                                     invalidate()
                                 }
+                            }
+                            DrawingTool.RULER -> {
+                                val (cx, cy) = screenToCanvas(sx, sy)
+                                dragCurrX = cx; dragCurrY = cy
+                                val dx = cx - dragStartX
+                                val dy = cy - dragStartY
+                                val dist = hypot(dx, dy)
+                                val deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                                activeRuler = RulerMeasurement(dragStartX, dragStartY, cx, cy, dist, deg)
+                                onRulerMeasured?.invoke(activeRuler)
+                                invalidate()
                             }
                             else -> {
                                 val (cx, cy) = screenToCanvas(sx, sy)
@@ -782,6 +970,11 @@ class DrawingCanvasView @JvmOverloads constructor(
                     invalidate()
                     return true
                 }
+                if (isDraggingPenHandle) {
+                    isDraggingPenHandle = false
+                    invalidate()
+                    return true
+                }
                 if (transformDragMode != 0) { transformDragMode = 0; invalidate(); return true }
                 if (cropDragHandle != 0) { cropDragHandle = 0; invalidate(); return true }
                 if (isDraggingTool) {
@@ -795,6 +988,15 @@ class DrawingCanvasView @JvmOverloads constructor(
                         isDraggingTool = false
                     } else if (activeTool == DrawingTool.HAND || activeTool == DrawingTool.ZOOM) {
                         isDraggingTool = false
+                    } else if (activeTool == DrawingTool.ROTATE_VIEW) {
+                        isDraggingTool = false
+                        snapRotationIfClose()
+                    } else if (activeTool == DrawingTool.RULER) {
+                        isDraggingTool = false
+                        activeRuler?.let { r ->
+                            onHudMessage?.invoke(String.format("Ruler: %.0f px · %.1f°", r.distancePx, r.angleDeg))
+                        }
+                        invalidate()
                     } else {
                         finishDragTool(doc)
                     }
@@ -818,7 +1020,8 @@ class DrawingCanvasView @JvmOverloads constructor(
                 mainHandler.removeCallbacks(longPressEyedropperRunnable)
                 mainHandler.removeCallbacks(quickShapeRunnable)
                 if (isDrawingStroke) abortCurrentStroke(doc)
-                isDraggingTool = false; transformDragMode = 0; cropDragHandle = 0
+                isDraggingTool = false; isDraggingPenHandle = false
+                transformDragMode = 0; cropDragHandle = 0
                 isNavigating = false; isEyedropperActive = false
                 invalidate()
                 return true
@@ -955,16 +1158,27 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     private fun startStroke(event: MotionEvent, pointerIndex: Int, pointerId: Int, toolType: Int, doc: CanvasDocument) {
         val layer = doc.activeLayer
-        if (quickMaskBitmap == null && layer.state.locked) { onHudMessage?.invoke("Layer is locked"); return }
-        if (quickMaskBitmap == null && !layer.state.visible) { onHudMessage?.invoke("Layer is hidden"); return }
+        val isSelBrush = activeTool == DrawingTool.SELECTION_BRUSH
+        if (!isSelBrush && quickMaskBitmap == null && layer.state.locked) { onHudMessage?.invoke("Layer is locked"); return }
+        if (!isSelBrush && quickMaskBitmap == null && !layer.state.visible) { onHudMessage?.invoke("Layer is hidden"); return }
 
-        val stylusEraserOverride = toolType == MotionEvent.TOOL_TYPE_ERASER ||
-            (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
+        val stylusEraserOverride = !isSelBrush && (toolType == MotionEvent.TOOL_TYPE_ERASER ||
+            (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0)
         effectiveStrokeTool = if (stylusEraserOverride) DrawingTool.ERASER else activeTool
+
+        brushEngine.secondaryColor = secondaryColor
+        brushEngine.historySnapshotBitmap = doc.historySnapshotBitmap
+        brushEngine.selectionBrushCombineMode = selectionCombineMode
+        brushEngine.backgroundEraserTolerance = preferences.colorDropThreshold
+
+        if (isSelBrush) {
+            selectionBrushBitmap?.let { if (!it.isRecycled) it.recycle() }
+            selectionBrushBitmap = Bitmap.createBitmap(doc.width, doc.height, Bitmap.Config.ARGB_8888)
+        }
 
         isDrawingStroke = true; activeStylusPointerId = pointerId; quickShapeSnapped = false
         rawStrokeSamples.clear()
-        if (quickMaskBitmap == null) doc.beginStrokeUndoCapture()
+        if (!isSelBrush && quickMaskBitmap == null) doc.beginStrokeUndoCapture()
 
         val sample = extractSample(event, pointerIndex, -1, toolType == MotionEvent.TOOL_TYPE_STYLUS)
         rawStrokeSamples.add(sample); lastStationaryCheckX = sample.x; lastStationaryCheckY = sample.y
@@ -972,14 +1186,15 @@ class DrawingCanvasView @JvmOverloads constructor(
         val dirty = brushEngine.beginStroke(
             sample, layer, doc.width, doc.height, effectiveStrokeTool,
             brushConfig.copy(pressureCurve = preferences.pressureCurve),
-            activeColor, guideMode, selectionManager.selectionPath, quickMaskBitmap
+            activeColor, guideMode, selectionManager.selectionPath, quickMaskBitmap, selectionBrushBitmap
         )
-        if (quickMaskBitmap == null && !dirty.isEmpty) doc.rebuildComposite(dirty)
+        if (!isSelBrush && quickMaskBitmap == null && !dirty.isEmpty) doc.rebuildComposite(dirty)
         invalidate()
     }
 
     private fun processStrokeMove(event: MotionEvent, pointerIndex: Int, doc: CanvasDocument) {
         val layer = doc.activeLayer
+        val isSelBrush = effectiveStrokeTool == DrawingTool.SELECTION_BRUSH
         val toolType = event.getToolType(pointerIndex)
         val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
         val cfg = brushConfig.copy(pressureCurve = preferences.pressureCurve)
@@ -1005,12 +1220,12 @@ class DrawingCanvasView @JvmOverloads constructor(
         for (h in 0 until event.historySize) {
             val sample = extractSample(event, pointerIndex, h, isStylus)
             rawStrokeSamples.add(sample)
-            val seg = brushEngine.continueStroke(sample, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip, quickMaskBitmap)
+            val seg = brushEngine.continueStroke(sample, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip, quickMaskBitmap, selectionBrushBitmap)
             if (!seg.isEmpty) { if (combinedDirty.isEmpty) combinedDirty.set(seg) else combinedDirty.union(seg) }
         }
         val current = extractSample(event, pointerIndex, -1, isStylus)
         rawStrokeSamples.add(current)
-        val seg = brushEngine.continueStroke(current, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip, quickMaskBitmap)
+        val seg = brushEngine.continueStroke(current, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip, quickMaskBitmap, selectionBrushBitmap)
         if (!seg.isEmpty) { if (combinedDirty.isEmpty) combinedDirty.set(seg) else combinedDirty.union(seg) }
 
         if (hypot(current.x - lastStationaryCheckX, current.y - lastStationaryCheckY) > 12f) {
@@ -1021,7 +1236,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             }
         }
         if (!combinedDirty.isEmpty) {
-            if (quickMaskBitmap == null) doc.rebuildComposite(combinedDirty)
+            if (!isSelBrush && quickMaskBitmap == null) doc.rebuildComposite(combinedDirty)
             invalidate()
         }
     }
@@ -1048,9 +1263,26 @@ class DrawingCanvasView @JvmOverloads constructor(
         mainHandler.removeCallbacks(quickShapeRunnable)
         isDrawingStroke = false; activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
         val dirty = brushEngine.endStroke()
-        if (quickMaskBitmap == null) {
+        if (effectiveStrokeTool == DrawingTool.SELECTION_BRUSH) {
+            val sb = selectionBrushBitmap
+            if (sb != null && !sb.isRecycled) {
+                selectionManager.applyFromBrushMaskBitmap(sb, selectionCombineMode)
+                sb.recycle()
+            }
+            selectionBrushBitmap = null
+            ensureAntsTicker()
+            onSelectionChanged?.invoke()
+            onHudMessage?.invoke(
+                if (selectionCombineMode == SelectionCombineMode.SUBTRACT) "Selection Subtracted" else "Selection Painted"
+            )
+        } else if (quickMaskBitmap == null) {
             val label = when (effectiveStrokeTool) {
                 DrawingTool.ERASER -> "Eraser"
+                DrawingTool.BACKGROUND_ERASER -> "Background Eraser"
+                DrawingTool.PIXEL_PENCIL -> "Pixel Pencil"
+                DrawingTool.COLOR_REPLACEMENT -> "Color Replacement"
+                DrawingTool.MIXER_BRUSH -> "Mixer Brush"
+                DrawingTool.HISTORY_BRUSH -> "History Brush"
                 DrawingTool.SMUDGE -> "Smudge"
                 DrawingTool.CLONE_STAMP -> "Clone Stamp"
                 DrawingTool.SPOT_HEAL -> "Spot Healing"
@@ -1071,7 +1303,10 @@ class DrawingCanvasView @JvmOverloads constructor(
     private fun abortCurrentStroke(doc: CanvasDocument) {
         mainHandler.removeCallbacks(quickShapeRunnable)
         val dirty = brushEngine.endStroke()
-        if (quickMaskBitmap == null) {
+        if (effectiveStrokeTool == DrawingTool.SELECTION_BRUSH) {
+            selectionBrushBitmap?.let { if (!it.isRecycled) it.recycle() }
+            selectionBrushBitmap = null
+        } else if (quickMaskBitmap == null) {
             doc.restoreStrokeBackupToActiveLayer(dirty)
             doc.cancelStrokeUndoCapture()
         }
@@ -1179,6 +1414,11 @@ class DrawingCanvasView @JvmOverloads constructor(
             canvas.drawBitmap(qm, 0f, 0f, quickMaskOverlayPaint)
         }
 
+        // Selection Brush live stroke overlay (blue Add / red Subtract)
+        selectionBrushBitmap?.takeIf { !it.isRecycled }?.let { sb ->
+            canvas.drawBitmap(sb, 0f, 0f, quickMaskOverlayPaint)
+        }
+
         if (isTransformPending && transformFloatingBmp != null) drawTransformOverlay(canvas, invScale)
 
         canvasBorderPaint.strokeWidth = 1.5f * invScale
@@ -1206,6 +1446,39 @@ class DrawingCanvasView @JvmOverloads constructor(
             for ((px, py) in polyLassoPoints) {
                 canvas.drawCircle(px, py, r, handleFillPaint)
                 canvas.drawCircle(px, py, r, handleStrokePaint)
+            }
+        }
+
+        // Pen Tool (P) Bezier curves, anchor squares & tangent handles
+        if (penPoints.isNotEmpty()) {
+            val path = buildPenPath(closePath = false)
+            handleStrokePaint.strokeWidth = 2.4f * invScale
+            canvas.drawPath(path, handleStrokePaint)
+            val sq = 6.5f * invScale
+            val hr = 4.5f * invScale
+            for (pt in penPoints) {
+                if (hypot(pt.outHandleX - pt.x, pt.outHandleY - pt.y) > 2f) {
+                    canvas.drawLine(pt.inHandleX, pt.inHandleY, pt.outHandleX, pt.outHandleY, handleStrokePaint)
+                    canvas.drawCircle(pt.inHandleX, pt.inHandleY, hr, handleFillPaint)
+                    canvas.drawCircle(pt.inHandleX, pt.inHandleY, hr, handleStrokePaint)
+                    canvas.drawCircle(pt.outHandleX, pt.outHandleY, hr, handleFillPaint)
+                    canvas.drawCircle(pt.outHandleX, pt.outHandleY, hr, handleStrokePaint)
+                }
+                canvas.drawRect(pt.x - sq, pt.y - sq, pt.x + sq, pt.y + sq, handleFillPaint)
+                canvas.drawRect(pt.x - sq, pt.y - sq, pt.x + sq, pt.y + sq, handleStrokePaint)
+            }
+        }
+
+        // Ruler Tool (I) live measurement line + endpoint crosshairs
+        activeRuler?.let { rm ->
+            if (activeTool == DrawingTool.RULER) {
+                handleStrokePaint.strokeWidth = 2.4f * invScale
+                canvas.drawLine(rm.x1, rm.y1, rm.x2, rm.y2, handleStrokePaint)
+                val arm = 12f * invScale
+                canvas.drawLine(rm.x1 - arm, rm.y1, rm.x1 + arm, rm.y1, handleStrokePaint)
+                canvas.drawLine(rm.x1, rm.y1 - arm, rm.x1, rm.y1 + arm, handleStrokePaint)
+                canvas.drawLine(rm.x2 - arm, rm.y2, rm.x2 + arm, rm.y2, handleStrokePaint)
+                canvas.drawLine(rm.x2, rm.y2 - arm, rm.x2, rm.y2 + arm, handleStrokePaint)
             }
         }
 
@@ -1286,6 +1559,11 @@ class DrawingCanvasView @JvmOverloads constructor(
                         if (shapeConfig.strokeEnabled) canvas.drawRoundRect(rect, cr, cr, pStroke)
                     }
                     ShapeKind.ELLIPSE -> { if (shapeConfig.fillEnabled) canvas.drawOval(rect, pFill); if (shapeConfig.strokeEnabled) canvas.drawOval(rect, pStroke) }
+                    ShapeKind.TRIANGLE, ShapeKind.POLYGON, ShapeKind.STAR -> {
+                        val sp = CanvasDocument.buildShapePath(rect, shapeConfig)
+                        if (shapeConfig.fillEnabled) canvas.drawPath(sp, pFill)
+                        if (shapeConfig.strokeEnabled) canvas.drawPath(sp, pStroke)
+                    }
                     ShapeKind.LINE, ShapeKind.ARROW -> canvas.drawLine(dragStartX, dragStartY, dragCurrX, dragCurrY, pStroke)
                 }
             }

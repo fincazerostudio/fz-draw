@@ -26,32 +26,42 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.AutoFixNormal
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Create
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.Deblur
 import androidx.compose.material.icons.rounded.Details
+import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterTiltShift
 import androidx.compose.material.icons.rounded.FormatColorFill
+import androidx.compose.material.icons.rounded.FormatPaint
 import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Gradient
 import androidx.compose.material.icons.rounded.Healing
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.InvertColors
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.PanoramaFishEye
 import androidx.compose.material.icons.rounded.Pentagon
+import androidx.compose.material.icons.rounded.ScreenRotationAlt
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Straighten
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Title
-import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.WaterDrop
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -76,7 +86,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.fincazerostudio.fzdraw.model.BuiltInBrushes
 import com.fincazerostudio.fzdraw.model.DrawingTool
 import com.fincazerostudio.fzdraw.model.PhotoshopToolSlot
 import com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots
@@ -88,13 +97,21 @@ fun iconForPhotoshopTool(tool: DrawingTool): ImageVector = when (tool) {
     DrawingTool.MARQUEE_ELLIPSE -> Icons.Rounded.PanoramaFishEye
     DrawingTool.LASSO -> Icons.Rounded.Gesture
     DrawingTool.POLY_LASSO -> Icons.Rounded.Pentagon
+    DrawingTool.SELECTION_BRUSH -> Icons.Rounded.Draw
     DrawingTool.MAGIC_WAND -> Icons.Rounded.AutoAwesome
     DrawingTool.CROP -> Icons.Rounded.Crop
     DrawingTool.EYEDROPPER -> Icons.Rounded.Colorize
+    DrawingTool.RULER -> Icons.Rounded.Straighten
     DrawingTool.SPOT_HEAL -> Icons.Rounded.Healing
     DrawingTool.CLONE_STAMP -> Icons.Rounded.AutoFixHigh
     DrawingTool.BRUSH -> Icons.Rounded.Brush
+    DrawingTool.PIXEL_PENCIL -> Icons.Rounded.Edit
+    DrawingTool.COLOR_REPLACEMENT -> Icons.Rounded.InvertColors
+    DrawingTool.MIXER_BRUSH -> Icons.Rounded.ColorLens
+    DrawingTool.HISTORY_BRUSH -> Icons.Rounded.History
     DrawingTool.ERASER -> Icons.Rounded.CleaningServices
+    DrawingTool.BACKGROUND_ERASER -> Icons.Rounded.AutoFixNormal
+    DrawingTool.MAGIC_ERASER -> Icons.Rounded.FormatPaint
     DrawingTool.GRADIENT -> Icons.Rounded.Gradient
     DrawingTool.FILL_BUCKET -> Icons.Rounded.FormatColorFill
     DrawingTool.BLUR_BRUSH -> Icons.Rounded.BlurOn
@@ -103,9 +120,11 @@ fun iconForPhotoshopTool(tool: DrawingTool): ImageVector = when (tool) {
     DrawingTool.DODGE -> Icons.Rounded.WbSunny
     DrawingTool.BURN -> Icons.Rounded.Contrast
     DrawingTool.SPONGE -> Icons.Rounded.Deblur
+    DrawingTool.PEN -> Icons.Rounded.Create
     DrawingTool.TEXT -> Icons.Rounded.Title
     DrawingTool.SHAPE -> Icons.Rounded.Category
     DrawingTool.HAND -> Icons.Rounded.PanTool
+    DrawingTool.ROTATE_VIEW -> Icons.Rounded.ScreenRotationAlt
     DrawingTool.ZOOM -> Icons.Rounded.Search
 }
 
@@ -409,88 +428,67 @@ private fun PhotoshopToolSlotButton(
             }
         }
 
-        // Sub-Tool Flyout Menu (or Quick Brush Preset Flyout when tapping active Brush B!)
+        // Sub-Tool Flyout Menu (exact Adobe Photoshop nested tool flyout!)
         DropdownMenu(
             expanded = flyoutOpen,
             onDismissRequest = onDismissFlyout,
             modifier = Modifier.background(FzColors.PanelSurfaceElevated)
         ) {
-            if (slot.id == "brush") {
-                Text(
-                    text = "BRUSH PRESETS (B)",
-                    color = FzColors.TextMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                )
-                BuiltInBrushes.all.forEach { preset ->
-                    val chosen = viewModel.brushConfig.preset.id == preset.id
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = preset.name,
-                                    color = if (chosen) FzColors.AccentSky else FzColors.TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Text(
-                                    text = preset.category,
-                                    color = FzColors.TextMuted,
-                                    fontSize = 10.sp
-                                )
-                            }
-                        },
-                        onClick = {
-                            viewModel.selectBrushPreset(preset)
-                            onDismissFlyout()
-                        }
-                    )
-                }
-            } else {
-                slot.tools.forEach { subTool ->
-                    val chosen = viewModel.activeTool == subTool
-                    DropdownMenuItem(
-                        leadingIcon = {
-                            Icon(
-                                iconForPhotoshopTool(subTool),
-                                contentDescription = null,
-                                tint = if (chosen) FzColors.AccentSky else FzColors.TextSecondary,
-                                modifier = Modifier.size(18.dp)
+            slot.tools.forEach { subTool ->
+                val chosen = viewModel.activeTool == subTool
+                DropdownMenuItem(
+                    leadingIcon = {
+                        Icon(
+                            iconForPhotoshopTool(subTool),
+                            contentDescription = null,
+                            tint = if (chosen) FzColors.AccentSky else FzColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    text = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = subTool.label,
+                                color = if (chosen) FzColors.AccentSky else FzColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal
                             )
-                        },
-                        text = {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = subTool.label,
-                                    color = if (chosen) FzColors.AccentSky else FzColors.TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal
-                                )
-                                Spacer(modifier = Modifier.width(14.dp))
-                                Text(
-                                    text = subTool.shortcut,
-                                    color = FzColors.TextMuted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-                        },
-                        onClick = {
-                            viewModel.selectTool(subTool)
-                            onDismissFlyout()
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Text(
+                                text = subTool.shortcut,
+                                color = FzColors.TextMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
                         }
-                    )
-                }
+                    },
+                    onClick = {
+                        viewModel.selectTool(subTool)
+                        onDismissFlyout()
+                    }
+                )
+            }
+            if (slot.id == "brush") {
+                HorizontalDivider(color = FzColors.Hairline)
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "Open Brush Studio & Custom Brushes (F5)...",
+                            color = FzColors.AccentSky,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    onClick = {
+                        viewModel.isRightInspectorOpen = true
+                        viewModel.inspectorTab = InspectorTab.BRUSHES
+                        onDismissFlyout()
+                    }
+                )
             }
         }
     }

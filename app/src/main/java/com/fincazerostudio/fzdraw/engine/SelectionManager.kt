@@ -238,6 +238,54 @@ class SelectionManager {
         _path = path
     }
 
+    /**
+     * Converts a painted Selection Brush stroke bitmap into a selection path combined via [mode].
+     */
+    fun applyFromBrushMaskBitmap(maskBmp: Bitmap, mode: SelectionCombineMode) {
+        val origW = maskBmp.width
+        val origH = maskBmp.height
+        val scale = if (origW > 512) 512f / origW else 1f
+        val w = (origW * scale).toInt().coerceAtLeast(1)
+        val h = (origH * scale).toInt().coerceAtLeast(1)
+        val work = if (scale < 1f) Bitmap.createScaledBitmap(maskBmp, w, h, false) else maskBmp
+        val pixels = IntArray(w * h)
+        work.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (work !== maskBmp) work.recycle()
+
+        val region = Region()
+        val span = Rect()
+        for (y in 0 until h) {
+            val row = y * w
+            var x = 0
+            while (x < w) {
+                if (((pixels[row + x] ushr 24) and 0xFF) > 32) {
+                    val start = x
+                    while (x < w && ((pixels[row + x] ushr 24) and 0xFF) > 32) x++
+                    span.set(start, y, x, y + 1)
+                    region.op(span, Region.Op.UNION)
+                } else {
+                    x++
+                }
+            }
+        }
+        val path = region.boundaryPath
+        if (path.isEmpty) return
+        if (scale < 1f) {
+            val m = android.graphics.Matrix()
+            m.setScale(origW.toFloat() / w, origH.toFloat() / h)
+            path.transform(m)
+        }
+        combinePath(path, mode, origW, origH)
+    }
+
+    /**
+     * Converts an arbitrary closed vector Path (such as from the Pen Tool) into a selection.
+     */
+    fun applyPath(shapePath: Path, mode: SelectionCombineMode, docWidth: Int, docHeight: Int) {
+        if (shapePath.isEmpty) return
+        combinePath(shapePath, mode, docWidth, docHeight)
+    }
+
     private fun combinePath(shape: Path, mode: SelectionCombineMode, docWidth: Int, docHeight: Int) {
         val docClip = Path().apply {
             addRect(0f, 0f, docWidth.toFloat(), docHeight.toFloat(), Path.Direction.CW)

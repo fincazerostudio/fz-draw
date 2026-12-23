@@ -55,11 +55,12 @@ object ImageFiltersEngine {
             }
         }
 
-        // 3. Fused Tone, Levels, Exposure, Warmth/Tint, HSL, Vignette & Grain pass
+        // 3. Fused Tone, Levels, Exposure, Warmth/Tint, HSL, Vignette, Grain & Posterize pass
         val hasTonePass = adj.brightness != 0f || adj.contrast != 0f || adj.exposure != 0f ||
             adj.hueShift != 0f || adj.saturation != 0f || adj.lightness != 0f ||
             adj.warmth != 0f || adj.tint != 0f || adj.blackPoint != 0f ||
-            adj.whitePoint != 1f || adj.gamma != 1f || adj.vignette > 0f || adj.grain > 0f
+            adj.whitePoint != 1f || adj.gamma != 1f || adj.vignette > 0f || adj.grain > 0f ||
+            adj.posterizeLevels >= 2
 
         if (hasTonePass) {
             val expMult = 2.0.pow(adj.exposure.toDouble()).toFloat()
@@ -70,6 +71,7 @@ object ImageFiltersEngine {
             val invGamma = 1f / adj.gamma.coerceIn(0.25f, 3f)
             val needHsl = adj.hueShift != 0f || adj.saturation != 0f || adj.lightness != 0f
             val hsl = FloatArray(3)
+            val postSteps = if (adj.posterizeLevels >= 2) (adj.posterizeLevels - 1).toFloat() else 0f
 
             val halfW = w * 0.5f
             val halfH = h * 0.5f
@@ -90,7 +92,6 @@ object ImageFiltersEngine {
                     var g = ((c ushr 8) and 0xFF) / 255f
                     var b = (c and 0xFF) / 255f
 
-                    // Exposure + Brightness
                     if (adj.exposure != 0f) {
                         r *= expMult; g *= expMult; b *= expMult
                     }
@@ -99,7 +100,6 @@ object ImageFiltersEngine {
                         r += br; g += br; b += br
                     }
 
-                    // Levels (Black/White points & Gamma)
                     if (bp > 0f || wp < 1f) {
                         r = ((r - bp) * invSpan).coerceIn(0f, 1f)
                         g = ((g - bp) * invSpan).coerceIn(0f, 1f)
@@ -111,14 +111,12 @@ object ImageFiltersEngine {
                         r = r.pow(invGamma); g = g.pow(invGamma); b = b.pow(invGamma)
                     }
 
-                    // Contrast
                     if (adj.contrast != 0f) {
                         r = ((r - 0.5f) * contrastFactor + 0.5f).coerceIn(0f, 1f)
                         g = ((g - 0.5f) * contrastFactor + 0.5f).coerceIn(0f, 1f)
                         b = ((b - 0.5f) * contrastFactor + 0.5f).coerceIn(0f, 1f)
                     }
 
-                    // Warmth & Tint
                     if (adj.warmth != 0f) {
                         r = (r + adj.warmth * 0.14f).coerceIn(0f, 1f)
                         b = (b - adj.warmth * 0.14f).coerceIn(0f, 1f)
@@ -127,7 +125,6 @@ object ImageFiltersEngine {
                         g = (g + adj.tint * 0.12f).coerceIn(0f, 1f)
                     }
 
-                    // Hue / Saturation / Lightness
                     if (needHsl) {
                         rgbToHsl(r, g, b, hsl)
                         hsl[0] = ((hsl[0] + adj.hueShift) % 360f + 360f) % 360f
@@ -137,7 +134,6 @@ object ImageFiltersEngine {
                         r = hsl[0]; g = hsl[1]; b = hsl[2]
                     }
 
-                    // Vignette
                     if (adj.vignette > 0f) {
                         val dx = (x - halfW) / maxDist
                         val d2 = dx * dx + dy2
@@ -145,7 +141,6 @@ object ImageFiltersEngine {
                         r *= vig; g *= vig; b *= vig
                     }
 
-                    // Film Grain
                     if (adj.grain > 0f) {
                         var hsh = idx * 374761393 + 668265263
                         hsh = (hsh xor (hsh ushr 13)) * 1274126177
@@ -153,6 +148,12 @@ object ImageFiltersEngine {
                         r = (r + noise).coerceIn(0f, 1f)
                         g = (g + noise).coerceIn(0f, 1f)
                         b = (b + noise).coerceIn(0f, 1f)
+                    }
+
+                    if (postSteps > 0f) {
+                        r = (r * postSteps).roundToInt() / postSteps
+                        g = (g * postSteps).roundToInt() / postSteps
+                        b = (b * postSteps).roundToInt() / postSteps
                     }
 
                     val ri = (r * 255f).roundToInt().coerceIn(0, 255)
@@ -246,6 +247,46 @@ object ImageFiltersEngine {
                 (r.roundToInt().coerceIn(0, 255) shl 16) or
                 (g.roundToInt().coerceIn(0, 255) shl 8) or
                 b.roundToInt().coerceIn(0, 255)
+        }
+        return wrapWithSelection(source, pixels, selectionPath)
+    }
+
+    fun sepiaTone(source: Bitmap, selectionPath: Path? = null): Bitmap {
+        val w = source.width
+        val h = source.height
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val a = c and 0xFF000000.toInt()
+            if (a == 0) continue
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val nr = (0.393f * r + 0.769f * g + 0.189f * b).roundToInt().coerceIn(0, 255)
+            val ng = (0.349f * r + 0.686f * g + 0.168f * b).roundToInt().coerceIn(0, 255)
+            val nb = (0.272f * r + 0.534f * g + 0.131f * b).roundToInt().coerceIn(0, 255)
+            pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
+        }
+        return wrapWithSelection(source, pixels, selectionPath)
+    }
+
+    fun gradientMap(source: Bitmap, shadowColor: Int, highlightColor: Int, selectionPath: Path? = null): Bitmap {
+        val w = source.width
+        val h = source.height
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+        val sR = Color.red(shadowColor); val sG = Color.green(shadowColor); val sB = Color.blue(shadowColor)
+        val hR = Color.red(highlightColor); val hG = Color.green(highlightColor); val hB = Color.blue(highlightColor)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val a = c and 0xFF000000.toInt()
+            if (a == 0) continue
+            val lum = (0.2126f * ((c ushr 16) and 0xFF) + 0.7152f * ((c ushr 8) and 0xFF) + 0.0722f * (c and 0xFF)) / 255f
+            val nr = (sR + (hR - sR) * lum).roundToInt().coerceIn(0, 255)
+            val ng = (sG + (hG - sG) * lum).roundToInt().coerceIn(0, 255)
+            val nb = (sB + (hB - sB) * lum).roundToInt().coerceIn(0, 255)
+            pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
         }
         return wrapWithSelection(source, pixels, selectionPath)
     }
