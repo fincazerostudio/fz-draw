@@ -3,20 +3,65 @@ package com.fincazerostudio.fzdraw.model
 import android.graphics.Color
 
 enum class DrawingTool(val label: String, val shortcut: String) {
-    MOVE("Move / Transform", "V"),
-    MARQUEE_RECT("Rect Marquee", "M"),
-    MARQUEE_ELLIPSE("Ellipse Marquee", "M"),
-    LASSO("Lasso Select", "L"),
+    MOVE("Move Tool", "V"),
+    MARQUEE_RECT("Rectangular Marquee", "M"),
+    MARQUEE_ELLIPSE("Elliptical Marquee", "M"),
+    LASSO("Lasso Tool", "L"),
+    POLY_LASSO("Polygonal Lasso", "L"),
     MAGIC_WAND("Magic Wand", "W"),
-    CROP("Crop Canvas", "C"),
-    BRUSH("Brush", "B"),
-    ERASER("Eraser", "E"),
-    SMUDGE("Smudge", "S"),
+    CROP("Crop Tool", "C"),
+    EYEDROPPER("Eyedropper Tool", "I"),
+    SPOT_HEAL("Spot Healing Brush", "J"),
+    CLONE_STAMP("Clone Stamp", "S"),
+    BRUSH("Brush Tool", "B"),
+    ERASER("Eraser Tool", "E"),
+    GRADIENT("Gradient Tool", "G"),
     FILL_BUCKET("Paint Bucket", "G"),
-    GRADIENT("Gradient", "G"),
-    SHAPE("Shape", "U"),
-    TEXT("Type", "T"),
-    EYEDROPPER("Eyedropper", "I")
+    BLUR_BRUSH("Blur Tool", "R"),
+    SHARPEN_BRUSH("Sharpen Tool", "R"),
+    SMUDGE("Smudge Tool", "R"),
+    DODGE("Dodge Tool", "O"),
+    BURN("Burn Tool", "O"),
+    SPONGE("Sponge Tool", "O"),
+    TEXT("Horizontal Type", "T"),
+    SHAPE("Shape Tool", "U"),
+    HAND("Hand Tool", "H"),
+    ZOOM("Zoom Tool", "Z");
+
+    val isPixelBrushTool: Boolean
+        get() = this == BRUSH || this == ERASER || this == SMUDGE ||
+            this == CLONE_STAMP || this == SPOT_HEAL ||
+            this == DODGE || this == BURN || this == SPONGE ||
+            this == BLUR_BRUSH || this == SHARPEN_BRUSH
+}
+
+/**
+ * Exact Adobe Photoshop vertical toolbar slot grouping (with sub-tool flyouts!).
+ */
+data class PhotoshopToolSlot(
+    val id: String,
+    val tools: List<DrawingTool>
+)
+
+object PhotoshopToolbarSlots {
+    val all: List<PhotoshopToolSlot> = listOf(
+        PhotoshopToolSlot("move", listOf(DrawingTool.MOVE)),
+        PhotoshopToolSlot("marquee", listOf(DrawingTool.MARQUEE_RECT, DrawingTool.MARQUEE_ELLIPSE)),
+        PhotoshopToolSlot("lasso", listOf(DrawingTool.LASSO, DrawingTool.POLY_LASSO)),
+        PhotoshopToolSlot("wand", listOf(DrawingTool.MAGIC_WAND)),
+        PhotoshopToolSlot("crop", listOf(DrawingTool.CROP)),
+        PhotoshopToolSlot("eyedropper", listOf(DrawingTool.EYEDROPPER)),
+        PhotoshopToolSlot("heal", listOf(DrawingTool.SPOT_HEAL, DrawingTool.CLONE_STAMP)),
+        PhotoshopToolSlot("brush", listOf(DrawingTool.BRUSH)),
+        PhotoshopToolSlot("eraser", listOf(DrawingTool.ERASER)),
+        PhotoshopToolSlot("fill", listOf(DrawingTool.GRADIENT, DrawingTool.FILL_BUCKET)),
+        PhotoshopToolSlot("focus", listOf(DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH, DrawingTool.SMUDGE)),
+        PhotoshopToolSlot("toning", listOf(DrawingTool.DODGE, DrawingTool.BURN, DrawingTool.SPONGE)),
+        PhotoshopToolSlot("type", listOf(DrawingTool.TEXT)),
+        PhotoshopToolSlot("shape", listOf(DrawingTool.SHAPE)),
+        PhotoshopToolSlot("hand", listOf(DrawingTool.HAND)),
+        PhotoshopToolSlot("zoom", listOf(DrawingTool.ZOOM))
+    )
 }
 
 enum class SelectionCombineMode(val label: String) {
@@ -42,6 +87,11 @@ enum class TextFontStyle(val label: String) {
     SANS("Sans"),
     SERIF("Serif"),
     MONO("Mono")
+}
+
+enum class SpongeMode(val label: String) {
+    SATURATE("Saturate"),
+    DESATURATE("Desaturate")
 }
 
 data class ShapeToolConfig(
@@ -75,7 +125,7 @@ data class LayerStyle(
     val strokeColor: Int = Color.WHITE,
     val strokeWidth: Float = 8f,
     val outerGlowEnabled: Boolean = false,
-    val outerGlowColor: Int = 0xFF38BDF8.toInt(),
+    val outerGlowColor: Int = 0xFF2680EB.toInt(),
     val outerGlowRadius: Float = 22f,
     val outerGlowOpacity: Float = 0.75f
 ) {
@@ -84,21 +134,21 @@ data class LayerStyle(
 }
 
 data class ImageAdjustments(
-    val brightness: Float = 0f,     // -1f..1f
-    val contrast: Float = 0f,       // -1f..1f
-    val exposure: Float = 0f,       // -2f..2f (EV stops)
-    val hueShift: Float = 0f,       // -180f..180f deg
-    val saturation: Float = 0f,     // -1f..1f
-    val lightness: Float = 0f,      // -1f..1f
-    val warmth: Float = 0f,         // -1f..1f
-    val tint: Float = 0f,           // -1f..1f
-    val blackPoint: Float = 0f,     // 0f..0.45f
-    val whitePoint: Float = 1f,     // 0.55f..1f
-    val gamma: Float = 1f,          // 0.3f..2.5f
-    val blurRadius: Int = 0,        // 0..45 px (StackBlur)
-    val sharpenAmount: Float = 0f,  // 0f..2f
-    val vignette: Float = 0f,       // 0f..1f
-    val grain: Float = 0f           // 0f..0.5f
+    val brightness: Float = 0f,
+    val contrast: Float = 0f,
+    val exposure: Float = 0f,
+    val hueShift: Float = 0f,
+    val saturation: Float = 0f,
+    val lightness: Float = 0f,
+    val warmth: Float = 0f,
+    val tint: Float = 0f,
+    val blackPoint: Float = 0f,
+    val whitePoint: Float = 1f,
+    val gamma: Float = 1f,
+    val blurRadius: Int = 0,
+    val sharpenAmount: Float = 0f,
+    val vignette: Float = 0f,
+    val grain: Float = 0f
 ) {
     val isIdentity: Boolean
         get() = brightness == 0f && contrast == 0f && exposure == 0f &&

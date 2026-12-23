@@ -73,12 +73,13 @@ class QuickShapeAndColorTest {
 
     @Test
     fun builtInBrushesAreConfigured() {
-        assertEquals(8, BuiltInBrushes.all.size)
+        assertEquals(10, BuiltInBrushes.all.size)
         BuiltInBrushes.all.forEach { preset ->
             assertNotNull(preset.id)
             assertTrue(preset.defaultSize in preset.minSize..preset.maxSize)
             assertTrue(preset.spacing > 0f)
         }
+        assertEquals(16, com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots.all.size)
     }
 
     @Test

@@ -42,15 +42,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Hardware-accelerated 90 Hz Photoshop/PhotoCraft + Procreate tablet canvas view.
- *
- * Supports:
- * - Raw 4,096-level stylus pressure, tilt, orientation, historical points, hover cursor & palm rejection
- * - Animated Marching Ants selection overlay (Rect/Ellipse Marquee, Lasso, Magic Wand)
- * - Live interactive Free Transform (Move, 4-corner Scale, Rotation handle)
- * - Interactive Rule-of-Thirds Canvas Crop with corner handles & aspect ratio lock
- * - Live Gradient drag vector, Shape drag preview, Paint Bucket, and Type placement
- * - 2-finger zoom/pan/rotate, 2-finger tap Undo, 3-finger tap Redo, 4-finger tap Fullscreen
+ * Hardware-accelerated 90 Hz Adobe Photoshop + Stylus tablet canvas view.
  */
 class DrawingCanvasView @JvmOverloads constructor(
     context: Context,
@@ -64,6 +56,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             if (changed && value != null) {
                 hasInitializedViewport = false
                 cancelInteractiveTransform(invalidateNow = false)
+                polyLassoPoints.clear()
                 resetCropRectToFull(value)
                 if (width > 0 && height > 0) fitToScreen()
             }
@@ -77,6 +70,9 @@ class DrawingCanvasView @JvmOverloads constructor(
             if (field != value) {
                 if (field == DrawingTool.MOVE && isTransformPending) {
                     commitInteractiveTransform()
+                }
+                if (field == DrawingTool.POLY_LASSO) {
+                    polyLassoPoints.clear()
                 }
                 field = value
                 if (value == DrawingTool.CROP) {
@@ -93,12 +89,19 @@ class DrawingCanvasView @JvmOverloads constructor(
     var secondaryColor: Int = Color.WHITE
     var guideMode: DrawingGuideMode = DrawingGuideMode.NONE
     var preferences: StudioPreferences = StudioPreferences()
-    var cropAspectRatio: Float? = null // null = Free, else width/height
+    var cropAspectRatio: Float? = null
+
+    // Photoshop tool modifiers
+    var isPickingCloneSource: Boolean = false
+    var zoomOutMode: Boolean = false
+    var quickMaskBitmap: Bitmap? = null
 
     // Callbacks back to Compose studio
     var onDocumentMutated: (() -> Unit)? = null
     var onSelectionChanged: (() -> Unit)? = null
     var onTransformStateChanged: ((Boolean) -> Unit)? = null
+    var onViewportZoomChanged: ((Int) -> Unit)? = null
+    var onCloneSourcePicked: (() -> Unit)? = null
     var onCanvasInteractionStarted: (() -> Unit)? = null
     var onTwoFingerUndo: (() -> Unit)? = null
     var onThreeFingerRedo: (() -> Unit)? = null
@@ -122,14 +125,20 @@ class DrawingCanvasView @JvmOverloads constructor(
     private var lastStationaryCheckX = 0f
     private var lastStationaryCheckY = 0f
 
-    // Generic drag-tool state (Marquee, Lasso, Shape, Gradient)
+    // Generic drag tools (Marquee, Lasso, Shape, Gradient, Hand, Scrubby Zoom)
     private var isDraggingTool = false
     private var dragToolPointerId = MotionEvent.INVALID_POINTER_ID
     private var dragStartX = 0f
     private var dragStartY = 0f
     private var dragCurrX = 0f
     private var dragCurrY = 0f
+    private var handPrevScreenX = 0f
+    private var handPrevScreenY = 0f
+    private var zoomStartScreenX = 0f
+    private var zoomStartScreenY = 0f
+    private var zoomScrubbed = false
     private val lassoPoints = ArrayList<Pair<Float, Float>>(128)
+    private val polyLassoPoints = ArrayList<Pair<Float, Float>>(32)
 
     // Interactive Move / Free Transform state
     var isTransformPending: Boolean = false
@@ -140,7 +149,7 @@ class DrawingCanvasView @JvmOverloads constructor(
     private var transformTy = 0f
     private var transformScale = 1f
     private var transformRotDeg = 0f
-    private var transformDragMode = 0 // 0=none, 1=move, 2=scale, 3=rotate
+    private var transformDragMode = 0
     private var transformPrevX = 0f
     private var transformPrevY = 0f
     private var transformStartDist = 1f
@@ -150,7 +159,7 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     // Interactive Crop state
     private var cropRect = RectF()
-    private var cropDragHandle = 0 // 0=none, 1=TL, 2=TR, 3=BR, 4=BL, 5=MOVE
+    private var cropDragHandle = 0
     private var cropPrevX = 0f
     private var cropPrevY = 0f
 
@@ -180,7 +189,7 @@ class DrawingCanvasView @JvmOverloads constructor(
     private var hoverScreenX = 0f
     private var hoverScreenY = 0f
 
-    // Marching ants animation phase
+    // Marching ants animation
     private var antsPhase = 0f
     private val mainHandler = Handler(Looper.getMainLooper())
     private val antsTicker = object : Runnable {
@@ -195,7 +204,7 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     private val quickShapeRunnable = Runnable {
         if (isDrawingStroke && !quickShapeSnapped && preferences.quickShapeEnabled &&
-            effectiveStrokeTool == DrawingTool.BRUSH
+            effectiveStrokeTool == DrawingTool.BRUSH && quickMaskBitmap == null
         ) {
             trySnapQuickShape()
         }
@@ -215,18 +224,19 @@ class DrawingCanvasView @JvmOverloads constructor(
         }
     }
 
-    // Paints
-    private val workspaceBgColor = 0xFF121215.toInt()
+    // Paints (Adobe Photoshop Dark Pasteboard #1E1E1E)
+    private val workspaceBgColor = 0xFF1E1E1E.toInt()
     private val canvasBitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val canvasShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x66000000 }
+    private val quickMaskOverlayPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 135 }
+    private val canvasShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x77000000 }
     private val canvasBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF2C2C34.toInt()
+        color = 0xFF454545.toInt()
         style = Paint.Style.STROKE
-        strokeWidth = 2f
+        strokeWidth = 1.5f
     }
     private val checkerPaint: Paint by lazy { createCheckerboardPaint() }
     private val guideLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF38BDF8.toInt()
+        color = 0xFF2680EB.toInt()
         style = Paint.Style.STROKE
         pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
     }
@@ -247,13 +257,10 @@ class DrawingCanvasView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val handleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF38BDF8.toInt()
+        color = 0xFF2680EB.toInt()
         style = Paint.Style.STROKE
     }
-    private val cropDimPaint = Paint().apply {
-        color = 0xAA000000.toInt()
-        style = Paint.Style.FILL
-    }
+    private val cropDimPaint = Paint().apply { color = 0xAA000000.toInt() }
     private val hoverCursorOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xCCFFFFFF.toInt()
         style = Paint.Style.STROKE
@@ -291,24 +298,21 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (!hasInitializedViewport && document != null && w > 0 && h > 0) {
-            fitToScreen()
-        }
+        if (!hasInitializedViewport && document != null && w > 0 && h > 0) fitToScreen()
     }
 
     fun fitToScreen() {
         val doc = document ?: return
         if (width <= 0 || height <= 0) return
-
-        val margin = min(width, height) * 0.08f
+        val margin = min(width, height) * 0.06f
         val availW = max(100f, width - margin * 2f)
         val availH = max(100f, height - margin * 2f)
         val scale = min(availW / doc.width.toFloat(), availH / doc.height.toFloat())
-
         viewMatrix.reset()
         viewMatrix.postScale(scale, scale)
         viewMatrix.postTranslate((width - doc.width * scale) * 0.5f, (height - doc.height * scale) * 0.5f)
         hasInitializedViewport = true
+        notifyZoomChanged()
         invalidate()
     }
 
@@ -317,13 +321,26 @@ class DrawingCanvasView @JvmOverloads constructor(
         if (width <= 0 || height <= 0) return
         viewMatrix.reset()
         viewMatrix.postTranslate((width - doc.width) * 0.5f, (height - doc.height) * 0.5f)
+        notifyZoomChanged()
         invalidate()
         onHudMessage?.invoke("Zoom: 100%")
     }
 
+    fun zoomByStep(factor: Float) {
+        val current = getCurrentScale()
+        val next = (current * factor).coerceIn(0.12f, 24f)
+        viewMatrix.postScale(next / current, next / current, width * 0.5f, height * 0.5f)
+        notifyZoomChanged()
+        invalidate()
+    }
+
     fun resetRotationAndFit() {
         fitToScreen()
-        onHudMessage?.invoke("Fit to Screen")
+        onHudMessage?.invoke("Fit on Screen")
+    }
+
+    private fun notifyZoomChanged() {
+        onViewportZoomChanged?.invoke((getCurrentScale() * 100f).roundToInt())
     }
 
     fun getCurrentScale(): Float {
@@ -344,6 +361,21 @@ class DrawingCanvasView @JvmOverloads constructor(
         return mapPointBuf[0] to mapPointBuf[1]
     }
 
+    fun closePolygonalLasso() {
+        val doc = document ?: return
+        if (polyLassoPoints.size >= 3) {
+            selectionManager.applyLasso(polyLassoPoints, selectionCombineMode, doc.width, doc.height)
+            polyLassoPoints.clear()
+            ensureAntsTicker()
+            onSelectionChanged?.invoke()
+            onHudMessage?.invoke("Polygon Selected")
+            invalidate()
+        } else {
+            polyLassoPoints.clear()
+            invalidate()
+        }
+    }
+
     fun performColorDropAtScreenPos(screenX: Float, screenY: Float, color: Int): Boolean {
         val doc = document ?: return false
         val (cx, cy) = screenToCanvas(screenX, screenY)
@@ -358,40 +390,33 @@ class DrawingCanvasView @JvmOverloads constructor(
         if (filled) {
             invalidate()
             onDocumentMutated?.invoke()
-            onHudMessage?.invoke("ColorDrop Filled")
+            onHudMessage?.invoke("Filled Region")
         }
         return filled
     }
 
-    // --- Interactive Free Transform API ---
+    // --- Interactive Free Transform ---
 
     private fun beginInteractiveTransformIfNeeded() {
         if (isTransformPending) return
         val doc = document ?: return
         val layer = doc.activeLayer
         if (layer.state.locked) {
-            onHudMessage?.invoke("Active layer is locked")
+            onHudMessage?.invoke("Layer is locked")
             return
         }
         val selPath = selectionManager.selectionPath
         val extracted = Bitmap.createBitmap(doc.width, doc.height, Bitmap.Config.ARGB_8888)
         val ec = Canvas(extracted)
         if (selPath != null && !selPath.isEmpty) {
-            ec.save()
-            ec.clipPath(selPath)
-            ec.drawBitmap(layer.bitmap, 0f, 0f, null)
-            ec.restore()
+            ec.save(); ec.clipPath(selPath); ec.drawBitmap(layer.bitmap, 0f, 0f, null); ec.restore()
             transformBaseRect = selectionManager.getBounds() ?: RectF(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
         } else {
             ec.drawBitmap(layer.bitmap, 0f, 0f, null)
-            transformBaseRect = computeContentBounds(layer.bitmap)
-                ?: RectF(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
+            transformBaseRect = computeContentBounds(layer.bitmap) ?: RectF(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
         }
         transformFloatingBmp = extracted
-        transformTx = 0f
-        transformTy = 0f
-        transformScale = 1f
-        transformRotDeg = 0f
+        transformTx = 0f; transformTy = 0f; transformScale = 1f; transformRotDeg = 0f
         isTransformPending = true
         onTransformStateChanged?.invoke(true)
         invalidate()
@@ -427,10 +452,7 @@ class DrawingCanvasView @JvmOverloads constructor(
         transformFloatingBmp = null
         isTransformPending = false
         transformDragMode = 0
-        transformTx = 0f
-        transformTy = 0f
-        transformScale = 1f
-        transformRotDeg = 0f
+        transformTx = 0f; transformTy = 0f; transformScale = 1f; transformRotDeg = 0f
         onTransformStateChanged?.invoke(false)
         if (invalidateNow) invalidate()
     }
@@ -449,7 +471,7 @@ class DrawingCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
-    // --- Interactive Crop API ---
+    // --- Crop ---
 
     private fun resetCropRectToFull(doc: CanvasDocument) {
         cropRect.set(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
@@ -459,20 +481,11 @@ class DrawingCanvasView @JvmOverloads constructor(
         cropAspectRatio = ratio
         val doc = document ?: return
         if (ratio != null) {
-            val w = doc.width.toFloat()
-            val h = doc.height.toFloat()
-            val targetW: Float
-            val targetH: Float
-            if (w / h > ratio) {
-                targetH = h * 0.9f
-                targetW = targetH * ratio
-            } else {
-                targetW = w * 0.9f
-                targetH = targetW / ratio
-            }
-            val l = (w - targetW) * 0.5f
-            val t = (h - targetH) * 0.5f
-            cropRect.set(l, t, l + targetW, t + targetH)
+            val w = doc.width.toFloat(); val h = doc.height.toFloat()
+            val tw: Float; val th: Float
+            if (w / h > ratio) { th = h * 0.9f; tw = th * ratio } else { tw = w * 0.9f; th = tw / ratio }
+            val l = (w - tw) * 0.5f; val t = (h - th) * 0.5f
+            cropRect.set(l, t, l + tw, t + th)
         } else {
             resetCropRectToFull(doc)
         }
@@ -480,28 +493,20 @@ class DrawingCanvasView @JvmOverloads constructor(
     }
 
     fun getCurrentCropRect(): Rect = Rect(
-        cropRect.left.roundToInt(),
-        cropRect.top.roundToInt(),
-        cropRect.right.roundToInt(),
-        cropRect.bottom.roundToInt()
+        cropRect.left.roundToInt(), cropRect.top.roundToInt(),
+        cropRect.right.roundToInt(), cropRect.bottom.roundToInt()
     )
 
-    // --- Hover & Touch Input ---
+    // --- Input Events ---
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
         val toolType = event.getToolType(0)
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                    isHovering = true
-                    hoverScreenX = event.x
-                    hoverScreenY = event.y
-                    invalidate()
+                    isHovering = true; hoverScreenX = event.x; hoverScreenY = event.y; invalidate()
                 }
-                MotionEvent.ACTION_HOVER_EXIT -> {
-                    isHovering = false
-                    invalidate()
-                }
+                MotionEvent.ACTION_HOVER_EXIT -> { isHovering = false; invalidate() }
             }
             return true
         }
@@ -527,10 +532,25 @@ class DrawingCanvasView @JvmOverloads constructor(
 
                 val (cx, cy) = screenToCanvas(event.x, event.y)
 
-                // Handle non-painting Photoshop tools directly (work with stylus OR finger!)
                 when (activeTool) {
                     DrawingTool.EYEDROPPER -> {
                         startEyedropper(event.x, event.y, pointerId, doc)
+                        return true
+                    }
+                    DrawingTool.HAND -> {
+                        isDraggingTool = true
+                        dragToolPointerId = pointerId
+                        handPrevScreenX = event.x
+                        handPrevScreenY = event.y
+                        return true
+                    }
+                    DrawingTool.ZOOM -> {
+                        isDraggingTool = true
+                        dragToolPointerId = pointerId
+                        zoomStartScreenX = event.x
+                        zoomStartScreenY = event.y
+                        handPrevScreenX = event.x
+                        zoomScrubbed = false
                         return true
                     }
                     DrawingTool.TEXT -> {
@@ -548,7 +568,7 @@ class DrawingCanvasView @JvmOverloads constructor(
                                 )
                             ) {
                                 onDocumentMutated?.invoke()
-                                onHudMessage?.invoke("Filled")
+                                onHudMessage?.invoke("Paint Bucket Fill")
                                 invalidate()
                             }
                         }
@@ -557,24 +577,32 @@ class DrawingCanvasView @JvmOverloads constructor(
                     DrawingTool.MAGIC_WAND -> {
                         if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
                             val ok = selectionManager.applyMagicWand(
-                                bitmap = doc.activeLayer.bitmap,
-                                startX = cx.roundToInt(),
-                                startY = cy.roundToInt(),
-                                tolerance = preferences.colorDropThreshold,
-                                mode = selectionCombineMode
+                                doc.activeLayer.bitmap, cx.roundToInt(), cy.roundToInt(),
+                                preferences.colorDropThreshold, selectionCombineMode
                             )
                             ensureAntsTicker()
                             onSelectionChanged?.invoke()
-                            onHudMessage?.invoke(if (ok) "Magic Wand Selected" else "No matching region")
+                            onHudMessage?.invoke(if (ok) "Magic Wand Selected" else "No matching pixels")
                             invalidate()
                         }
                         return true
                     }
+                    DrawingTool.POLY_LASSO -> {
+                        val hitR = 26f / getCurrentScale()
+                        if (polyLassoPoints.size >= 3) {
+                            val first = polyLassoPoints.first()
+                            if (hypot(cx - first.first, cy - first.second) < hitR) {
+                                closePolygonalLasso()
+                                return true
+                            }
+                        }
+                        polyLassoPoints.add(cx to cy)
+                        invalidate()
+                        return true
+                    }
                     DrawingTool.MOVE -> {
                         beginInteractiveTransformIfNeeded()
-                        if (isTransformPending) {
-                            startTransformDrag(cx, cy, pointerId)
-                        }
+                        if (isTransformPending) startTransformDrag(cx, cy, pointerId)
                         return true
                     }
                     DrawingTool.CROP -> {
@@ -585,23 +613,27 @@ class DrawingCanvasView @JvmOverloads constructor(
                     DrawingTool.GRADIENT, DrawingTool.SHAPE -> {
                         isDraggingTool = true
                         dragToolPointerId = pointerId
-                        dragStartX = cx
-                        dragStartY = cy
-                        dragCurrX = cx
-                        dragCurrY = cy
-                        lassoPoints.clear()
-                        lassoPoints.add(cx to cy)
+                        dragStartX = cx; dragStartY = cy; dragCurrX = cx; dragCurrY = cy
+                        lassoPoints.clear(); lassoPoints.add(cx to cy)
                         invalidate()
                         return true
                     }
-                    DrawingTool.BRUSH, DrawingTool.ERASER, DrawingTool.SMUDGE -> {
+                    else -> {
+                        // Clone Stamp: first tap (or when Set Source mode active) drops source reticle!
+                        if (activeTool == DrawingTool.CLONE_STAMP && (isPickingCloneSource || !brushEngine.hasCloneSource)) {
+                            brushEngine.setCloneSource(cx, cy)
+                            isPickingCloneSource = false
+                            onCloneSourcePicked?.invoke()
+                            onHudMessage?.invoke("Clone Source Set — Paint to clone")
+                            invalidate()
+                            return true
+                        }
                         val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
                         val isMouse = toolType == MotionEvent.TOOL_TYPE_MOUSE
                         if (isStylus || isMouse || !preferences.stylusOnlyDrawing) {
                             startStroke(event, actionIndex, pointerId, toolType, doc)
                         } else {
-                            eyedropperScreenX = event.x
-                            eyedropperScreenY = event.y
+                            eyedropperScreenX = event.x; eyedropperScreenY = event.y
                             eyedropperPointerId = pointerId
                             mainHandler.removeCallbacks(longPressEyedropperRunnable)
                             mainHandler.postDelayed(longPressEyedropperRunnable, 420L)
@@ -627,15 +659,10 @@ class DrawingCanvasView @JvmOverloads constructor(
                     }
                 }
                 if (isDraggingTool && (event.eventTime - gestureDownTimeMs) < 160L) {
-                    isDraggingTool = false
-                    lassoPoints.clear()
+                    isDraggingTool = false; lassoPoints.clear()
                 }
-                if (transformDragMode != 0 && (event.eventTime - gestureDownTimeMs) < 140L) {
-                    transformDragMode = 0
-                }
-                if (cropDragHandle != 0 && (event.eventTime - gestureDownTimeMs) < 140L) {
-                    cropDragHandle = 0
-                }
+                if (transformDragMode != 0 && (event.eventTime - gestureDownTimeMs) < 140L) transformDragMode = 0
+                if (cropDragHandle != 0 && (event.eventTime - gestureDownTimeMs) < 140L) cropDragHandle = 0
 
                 if (!isDrawingStroke && !isEyedropperActive && !isDraggingTool && transformDragMode == 0 && cropDragHandle == 0 && event.pointerCount == 2) {
                     beginTwoFingerNavigation(event)
@@ -662,7 +689,6 @@ class DrawingCanvasView @JvmOverloads constructor(
                     if (idx >= 0) updateEyedropper(event.getX(idx), event.getY(idx), doc)
                     return true
                 }
-
                 if (transformDragMode != 0) {
                     val idx = event.findPointerIndex(dragToolPointerId)
                     if (idx >= 0) {
@@ -671,7 +697,6 @@ class DrawingCanvasView @JvmOverloads constructor(
                     }
                     return true
                 }
-
                 if (cropDragHandle != 0) {
                     val idx = event.findPointerIndex(dragToolPointerId)
                     if (idx >= 0) {
@@ -680,30 +705,49 @@ class DrawingCanvasView @JvmOverloads constructor(
                     }
                     return true
                 }
-
                 if (isDraggingTool) {
                     val idx = event.findPointerIndex(dragToolPointerId)
                     if (idx >= 0) {
-                        val (cx, cy) = screenToCanvas(event.getX(idx), event.getY(idx))
-                        dragCurrX = cx
-                        dragCurrY = cy
-                        if (activeTool == DrawingTool.LASSO) {
-                            val last = lassoPoints.lastOrNull()
-                            if (last == null || hypot(cx - last.first, cy - last.second) > 4f) {
-                                lassoPoints.add(cx to cy)
+                        val sx = event.getX(idx); val sy = event.getY(idx)
+                        when (activeTool) {
+                            DrawingTool.HAND -> {
+                                viewMatrix.postTranslate(sx - handPrevScreenX, sy - handPrevScreenY)
+                                handPrevScreenX = sx; handPrevScreenY = sy
+                                invalidate()
+                            }
+                            DrawingTool.ZOOM -> {
+                                val dx = sx - handPrevScreenX
+                                if (abs(sx - zoomStartScreenX) > 10f) zoomScrubbed = true
+                                if (zoomScrubbed) {
+                                    val factor = (1f + dx * 0.0045f).coerceIn(0.85f, 1.18f)
+                                    val cur = getCurrentScale()
+                                    val nxt = (cur * factor).coerceIn(0.12f, 24f)
+                                    viewMatrix.postScale(nxt / cur, nxt / cur, zoomStartScreenX, zoomStartScreenY)
+                                    handPrevScreenX = sx
+                                    notifyZoomChanged()
+                                    invalidate()
+                                }
+                            }
+                            else -> {
+                                val (cx, cy) = screenToCanvas(sx, sy)
+                                dragCurrX = cx; dragCurrY = cy
+                                if (activeTool == DrawingTool.LASSO) {
+                                    val last = lassoPoints.lastOrNull()
+                                    if (last == null || hypot(cx - last.first, cy - last.second) > 4f) {
+                                        lassoPoints.add(cx to cy)
+                                    }
+                                }
+                                invalidate()
                             }
                         }
-                        invalidate()
                     }
                     return true
                 }
-
                 if (isDrawingStroke) {
                     val idx = event.findPointerIndex(activeStylusPointerId)
                     if (idx >= 0) processStrokeMove(event, idx, doc)
                     return true
                 }
-
                 if (isNavigating && event.pointerCount >= 2) {
                     updateTwoFingerNavigation(event)
                     return true
@@ -730,28 +774,26 @@ class DrawingCanvasView @JvmOverloads constructor(
                     invalidate()
                     return true
                 }
-                if (transformDragMode != 0) {
-                    transformDragMode = 0
-                    invalidate()
-                    return true
-                }
-                if (cropDragHandle != 0) {
-                    cropDragHandle = 0
-                    invalidate()
-                    return true
-                }
+                if (transformDragMode != 0) { transformDragMode = 0; invalidate(); return true }
+                if (cropDragHandle != 0) { cropDragHandle = 0; invalidate(); return true }
                 if (isDraggingTool) {
-                    finishDragTool(doc)
+                    if (activeTool == DrawingTool.ZOOM && !zoomScrubbed) {
+                        val factor = if (zoomOutMode) 0.72f else 1.38f
+                        val cur = getCurrentScale()
+                        val nxt = (cur * factor).coerceIn(0.12f, 24f)
+                        viewMatrix.postScale(nxt / cur, nxt / cur, zoomStartScreenX, zoomStartScreenY)
+                        notifyZoomChanged()
+                        invalidate()
+                        isDraggingTool = false
+                    } else if (activeTool == DrawingTool.HAND || activeTool == DrawingTool.ZOOM) {
+                        isDraggingTool = false
+                    } else {
+                        finishDragTool(doc)
+                    }
                     return true
                 }
-                if (isDrawingStroke) {
-                    finishStroke(doc)
-                    return true
-                }
-                if (isNavigating) {
-                    isNavigating = false
-                    snapRotationIfClose()
-                }
+                if (isDrawingStroke) { finishStroke(doc); return true }
+                if (isNavigating) { isNavigating = false; snapRotationIfClose() }
 
                 val duration = event.eventTime - gestureDownTimeMs
                 if (!gestureMovedTooFar && duration < 320L) {
@@ -768,11 +810,8 @@ class DrawingCanvasView @JvmOverloads constructor(
                 mainHandler.removeCallbacks(longPressEyedropperRunnable)
                 mainHandler.removeCallbacks(quickShapeRunnable)
                 if (isDrawingStroke) abortCurrentStroke(doc)
-                isDraggingTool = false
-                transformDragMode = 0
-                cropDragHandle = 0
-                isNavigating = false
-                isEyedropperActive = false
+                isDraggingTool = false; transformDragMode = 0; cropDragHandle = 0
+                isNavigating = false; isEyedropperActive = false
                 invalidate()
                 return true
             }
@@ -786,36 +825,26 @@ class DrawingCanvasView @JvmOverloads constructor(
         when (activeTool) {
             DrawingTool.MARQUEE_RECT -> {
                 selectionManager.applyRect(rect, selectionCombineMode, doc.width, doc.height)
-                ensureAntsTicker()
-                onSelectionChanged?.invoke()
+                ensureAntsTicker(); onSelectionChanged?.invoke()
             }
             DrawingTool.MARQUEE_ELLIPSE -> {
                 selectionManager.applyEllipse(rect, selectionCombineMode, doc.width, doc.height)
-                ensureAntsTicker()
-                onSelectionChanged?.invoke()
+                ensureAntsTicker(); onSelectionChanged?.invoke()
             }
             DrawingTool.LASSO -> {
                 selectionManager.applyLasso(lassoPoints, selectionCombineMode, doc.width, doc.height)
-                lassoPoints.clear()
-                ensureAntsTicker()
-                onSelectionChanged?.invoke()
+                lassoPoints.clear(); ensureAntsTicker(); onSelectionChanged?.invoke()
             }
             DrawingTool.GRADIENT -> {
                 if (hypot(dragCurrX - dragStartX, dragCurrY - dragStartY) > 6f) {
-                    doc.drawGradient(
-                        dragStartX, dragStartY, dragCurrX, dragCurrY,
-                        activeColor, secondaryColor, gradientConfig, selectionManager.selectionPath
-                    )
+                    doc.drawGradient(dragStartX, dragStartY, dragCurrX, dragCurrY, activeColor, secondaryColor, gradientConfig, selectionManager.selectionPath)
                     onDocumentMutated?.invoke()
-                    onHudMessage?.invoke("${gradientConfig.kind.label} Gradient Applied")
+                    onHudMessage?.invoke("${gradientConfig.kind.label} Gradient")
                 }
             }
             DrawingTool.SHAPE -> {
                 if (hypot(dragCurrX - dragStartX, dragCurrY - dragStartY) > 4f) {
-                    doc.drawShape(
-                        dragStartX, dragStartY, dragCurrX, dragCurrY,
-                        activeColor, secondaryColor, shapeConfig, selectionManager.selectionPath
-                    )
+                    doc.drawShape(dragStartX, dragStartY, dragCurrX, dragCurrY, activeColor, secondaryColor, shapeConfig, selectionManager.selectionPath)
                     onDocumentMutated?.invoke()
                     onHudMessage?.invoke("Drew ${shapeConfig.kind.label}")
                 }
@@ -824,8 +853,6 @@ class DrawingCanvasView @JvmOverloads constructor(
         }
         invalidate()
     }
-
-    // --- Transform Drag Math ---
 
     private fun startTransformDrag(cx: Float, cy: Float, pointerId: Int) {
         dragToolPointerId = pointerId
@@ -842,14 +869,12 @@ class DrawingCanvasView @JvmOverloads constructor(
         val center = floatArrayOf(transformBaseRect.centerX(), transformBaseRect.centerY())
         m.mapPoints(center)
 
-        // Check rotation handle first
         if (hypot(cx - corners[8], cy - corners[9]) < hitR) {
             transformDragMode = 3
             transformStartAngle = atan2(cy - center[1], cx - center[0])
             transformStartRot = transformRotDeg
             return
         }
-        // Check 4 corner scale handles
         for (k in 0 until 4) {
             if (hypot(cx - corners[k * 2], cy - corners[k * 2 + 1]) < hitR) {
                 transformDragMode = 2
@@ -858,47 +883,27 @@ class DrawingCanvasView @JvmOverloads constructor(
                 return
             }
         }
-        // Default: free move
-        transformDragMode = 1
-        transformPrevX = cx
-        transformPrevY = cy
+        transformDragMode = 1; transformPrevX = cx; transformPrevY = cy
     }
 
     private fun updateTransformDrag(cx: Float, cy: Float) {
         val m = buildCurrentTransformMatrix()
         val center = floatArrayOf(transformBaseRect.centerX(), transformBaseRect.centerY())
         m.mapPoints(center)
-
         when (transformDragMode) {
-            1 -> {
-                transformTx += (cx - transformPrevX)
-                transformTy += (cy - transformPrevY)
-                transformPrevX = cx
-                transformPrevY = cy
-            }
-            2 -> {
-                val dist = max(8f, hypot(cx - center[0], cy - center[1]))
-                transformScale = (transformStartScale * (dist / transformStartDist)).coerceIn(0.1f, 8f)
-            }
+            1 -> { transformTx += (cx - transformPrevX); transformTy += (cy - transformPrevY); transformPrevX = cx; transformPrevY = cy }
+            2 -> { transformScale = (transformStartScale * (max(8f, hypot(cx - center[0], cy - center[1])) / transformStartDist)).coerceIn(0.1f, 8f) }
             3 -> {
-                val angle = atan2(cy - center[1], cx - center[0])
-                var deg = transformStartRot + Math.toDegrees((angle - transformStartAngle).toDouble()).toFloat()
-                // Snap gently near 0/90/180/-90
-                for (snap in floatArrayOf(0f, 90f, 180f, -90f, -180f)) {
-                    if (abs(deg - snap) < 3.5f) { deg = snap; break }
-                }
+                var deg = transformStartRot + Math.toDegrees((atan2(cy - center[1], cx - center[0]) - transformStartAngle).toDouble()).toFloat()
+                for (snap in floatArrayOf(0f, 90f, 180f, -90f, -180f)) { if (abs(deg - snap) < 3.5f) { deg = snap; break } }
                 transformRotDeg = deg
             }
         }
         invalidate()
     }
 
-    // --- Crop Drag Math ---
-
     private fun startCropDrag(cx: Float, cy: Float, pointerId: Int) {
-        dragToolPointerId = pointerId
-        cropPrevX = cx
-        cropPrevY = cy
+        dragToolPointerId = pointerId; cropPrevX = cx; cropPrevY = cy
         val hitR = 44f / getCurrentScale()
         cropDragHandle = when {
             hypot(cx - cropRect.left, cy - cropRect.top) < hitR -> 1
@@ -911,43 +916,18 @@ class DrawingCanvasView @JvmOverloads constructor(
     }
 
     private fun updateCropDrag(cx: Float, cy: Float, doc: CanvasDocument) {
-        val minSize = 64f
-        val dw = doc.width.toFloat()
-        val dh = doc.height.toFloat()
-        val x = cx.coerceIn(0f, dw)
-        val y = cy.coerceIn(0f, dh)
-
+        val minSize = 64f; val dw = doc.width.toFloat(); val dh = doc.height.toFloat()
+        val x = cx.coerceIn(0f, dw); val y = cy.coerceIn(0f, dh)
         when (cropDragHandle) {
-            1 -> {
-                cropRect.left = min(x, cropRect.right - minSize)
-                cropRect.top = min(y, cropRect.bottom - minSize)
-                enforceCropAspect(anchorRight = true, anchorBottom = true, dw = dw, dh = dh)
-            }
-            2 -> {
-                cropRect.right = max(x, cropRect.left + minSize)
-                cropRect.top = min(y, cropRect.bottom - minSize)
-                enforceCropAspect(anchorRight = false, anchorBottom = true, dw = dw, dh = dh)
-            }
-            3 -> {
-                cropRect.right = max(x, cropRect.left + minSize)
-                cropRect.bottom = max(y, cropRect.top + minSize)
-                enforceCropAspect(anchorRight = false, anchorBottom = false, dw = dw, dh = dh)
-            }
-            4 -> {
-                cropRect.left = min(x, cropRect.right - minSize)
-                cropRect.bottom = max(y, cropRect.top + minSize)
-                enforceCropAspect(anchorRight = true, anchorBottom = false, dw = dw, dh = dh)
-            }
+            1 -> { cropRect.left = min(x, cropRect.right - minSize); cropRect.top = min(y, cropRect.bottom - minSize); enforceCropAspect(true, true, dw, dh) }
+            2 -> { cropRect.right = max(x, cropRect.left + minSize); cropRect.top = min(y, cropRect.bottom - minSize); enforceCropAspect(false, true, dw, dh) }
+            3 -> { cropRect.right = max(x, cropRect.left + minSize); cropRect.bottom = max(y, cropRect.top + minSize); enforceCropAspect(false, false, dw, dh) }
+            4 -> { cropRect.left = min(x, cropRect.right - minSize); cropRect.bottom = max(y, cropRect.top + minSize); enforceCropAspect(true, false, dw, dh) }
             5 -> {
-                val dx = cx - cropPrevX
-                val dy = cy - cropPrevY
-                val w = cropRect.width()
-                val h = cropRect.height()
-                val nl = (cropRect.left + dx).coerceIn(0f, dw - w)
-                val nt = (cropRect.top + dy).coerceIn(0f, dh - h)
-                cropRect.set(nl, nt, nl + w, nt + h)
-                cropPrevX = cx
-                cropPrevY = cy
+                val w = cropRect.width(); val h = cropRect.height()
+                val nl = (cropRect.left + (cx - cropPrevX)).coerceIn(0f, dw - w)
+                val nt = (cropRect.top + (cy - cropPrevY)).coerceIn(0f, dh - h)
+                cropRect.set(nl, nt, nl + w, nt + h); cropPrevX = cx; cropPrevY = cy
             }
         }
         invalidate()
@@ -955,61 +935,38 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     private fun enforceCropAspect(anchorRight: Boolean, anchorBottom: Boolean, dw: Float, dh: Float) {
         val ratio = cropAspectRatio ?: return
-        val w = cropRect.width()
-        var h = w / ratio
+        var h = cropRect.width() / ratio
         if (h > dh) {
-            h = dh
-            val nw = h * ratio
-            if (anchorRight) cropRect.left = (cropRect.right - nw).coerceAtLeast(0f)
-            else cropRect.right = (cropRect.left + nw).coerceAtMost(dw)
+            h = dh; val nw = h * ratio
+            if (anchorRight) cropRect.left = (cropRect.right - nw).coerceAtLeast(0f) else cropRect.right = (cropRect.left + nw).coerceAtMost(dw)
         }
-        if (anchorBottom) {
-            cropRect.top = (cropRect.bottom - h).coerceAtLeast(0f)
-        } else {
-            cropRect.bottom = (cropRect.top + h).coerceAtMost(dh)
-        }
+        if (anchorBottom) cropRect.top = (cropRect.bottom - h).coerceAtLeast(0f) else cropRect.bottom = (cropRect.top + h).coerceAtMost(dh)
     }
 
-    // --- 90Hz Brush Stroke Pipeline ---
+    // --- 90Hz Stroke Pipeline ---
 
     private fun startStroke(event: MotionEvent, pointerIndex: Int, pointerId: Int, toolType: Int, doc: CanvasDocument) {
         val layer = doc.activeLayer
-        if (layer.state.locked) {
-            onHudMessage?.invoke("Active layer is locked")
-            return
-        }
-        if (!layer.state.visible) {
-            onHudMessage?.invoke("Active layer is hidden")
-            return
-        }
+        if (quickMaskBitmap == null && layer.state.locked) { onHudMessage?.invoke("Layer is locked"); return }
+        if (quickMaskBitmap == null && !layer.state.visible) { onHudMessage?.invoke("Layer is hidden"); return }
 
         val stylusEraserOverride = toolType == MotionEvent.TOOL_TYPE_ERASER ||
             (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
         effectiveStrokeTool = if (stylusEraserOverride) DrawingTool.ERASER else activeTool
 
-        isDrawingStroke = true
-        activeStylusPointerId = pointerId
-        quickShapeSnapped = false
+        isDrawingStroke = true; activeStylusPointerId = pointerId; quickShapeSnapped = false
         rawStrokeSamples.clear()
+        if (quickMaskBitmap == null) doc.beginStrokeUndoCapture()
 
-        doc.beginStrokeUndoCapture()
         val sample = extractSample(event, pointerIndex, -1, toolType == MotionEvent.TOOL_TYPE_STYLUS)
-        rawStrokeSamples.add(sample)
-        lastStationaryCheckX = sample.x
-        lastStationaryCheckY = sample.y
+        rawStrokeSamples.add(sample); lastStationaryCheckX = sample.x; lastStationaryCheckY = sample.y
 
         val dirty = brushEngine.beginStroke(
-            sample = sample,
-            layer = layer,
-            docWidth = doc.width,
-            docHeight = doc.height,
-            tool = effectiveStrokeTool,
-            config = brushConfig.copy(pressureCurve = preferences.pressureCurve),
-            color = activeColor,
-            guideMode = guideMode,
-            selectionClip = selectionManager.selectionPath
+            sample, layer, doc.width, doc.height, effectiveStrokeTool,
+            brushConfig.copy(pressureCurve = preferences.pressureCurve),
+            activeColor, guideMode, selectionManager.selectionPath, quickMaskBitmap
         )
-        if (!dirty.isEmpty) doc.rebuildComposite(dirty)
+        if (quickMaskBitmap == null && !dirty.isEmpty) doc.rebuildComposite(dirty)
         invalidate()
     }
 
@@ -1024,48 +981,39 @@ class DrawingCanvasView @JvmOverloads constructor(
             val latest = extractSample(event, pointerIndex, -1, isStylus)
             val first = rawStrokeSamples.firstOrNull() ?: return
             if (hypot(latest.x - lastStationaryCheckX, latest.y - lastStationaryCheckY) > 3f) {
-                lastStationaryCheckX = latest.x
-                lastStationaryCheckY = latest.y
+                lastStationaryCheckX = latest.x; lastStationaryCheckY = latest.y
                 val avgP = rawStrokeSamples.map { it.pressure }.average().toFloat().coerceIn(0.25f, 1f)
-                val updatedLine = DetectedShape.Line(first.x, first.y, latest.x, latest.y, avgP)
                 doc.restoreStrokeBackupToActiveLayer(brushEngine.getCurrentStrokeDirtyRect())
                 val newDirty = brushEngine.replayStroke(
-                    QuickShapeDetector.generateSamples(updatedLine),
+                    QuickShapeDetector.generateSamples(DetectedShape.Line(first.x, first.y, latest.x, latest.y, avgP)),
                     layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip
                 )
-                doc.rebuildComposite(newDirty)
-                invalidate()
+                doc.rebuildComposite(newDirty); invalidate()
             }
             return
         }
 
         val combinedDirty = Rect()
-        val histSize = event.historySize
-        for (h in 0 until histSize) {
+        for (h in 0 until event.historySize) {
             val sample = extractSample(event, pointerIndex, h, isStylus)
             rawStrokeSamples.add(sample)
-            val seg = brushEngine.continueStroke(sample, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip)
-            if (!seg.isEmpty) {
-                if (combinedDirty.isEmpty) combinedDirty.set(seg) else combinedDirty.union(seg)
-            }
+            val seg = brushEngine.continueStroke(sample, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip, quickMaskBitmap)
+            if (!seg.isEmpty) { if (combinedDirty.isEmpty) combinedDirty.set(seg) else combinedDirty.union(seg) }
         }
         val current = extractSample(event, pointerIndex, -1, isStylus)
         rawStrokeSamples.add(current)
-        val seg = brushEngine.continueStroke(current, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip)
-        if (!seg.isEmpty) {
-            if (combinedDirty.isEmpty) combinedDirty.set(seg) else combinedDirty.union(seg)
-        }
+        val seg = brushEngine.continueStroke(current, layer, doc.width, doc.height, effectiveStrokeTool, cfg, activeColor, guideMode, clip, quickMaskBitmap)
+        if (!seg.isEmpty) { if (combinedDirty.isEmpty) combinedDirty.set(seg) else combinedDirty.union(seg) }
 
         if (hypot(current.x - lastStationaryCheckX, current.y - lastStationaryCheckY) > 12f) {
-            lastStationaryCheckX = current.x
-            lastStationaryCheckY = current.y
+            lastStationaryCheckX = current.x; lastStationaryCheckY = current.y
             mainHandler.removeCallbacks(quickShapeRunnable)
-            if (preferences.quickShapeEnabled && effectiveStrokeTool == DrawingTool.BRUSH && rawStrokeSamples.size >= 8) {
+            if (preferences.quickShapeEnabled && effectiveStrokeTool == DrawingTool.BRUSH && quickMaskBitmap == null && rawStrokeSamples.size >= 8) {
                 mainHandler.postDelayed(quickShapeRunnable, 440L)
             }
         }
         if (!combinedDirty.isEmpty) {
-            doc.rebuildComposite(combinedDirty)
+            if (quickMaskBitmap == null) doc.rebuildComposite(combinedDirty)
             invalidate()
         }
     }
@@ -1080,9 +1028,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             brushConfig.copy(pressureCurve = preferences.pressureCurve),
             activeColor, guideMode, selectionManager.selectionPath
         )
-        quickShapeSnapped = true
-        doc.rebuildComposite(newDirty)
-        invalidate()
+        quickShapeSnapped = true; doc.rebuildComposite(newDirty); invalidate()
         val label = when (shape) {
             is DetectedShape.Line -> "QuickShape: Line"
             is DetectedShape.Ellipse -> if (shape.isCircle) "QuickShape: Circle" else "QuickShape: Ellipse"
@@ -1092,34 +1038,37 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     private fun finishStroke(doc: CanvasDocument) {
         mainHandler.removeCallbacks(quickShapeRunnable)
-        isDrawingStroke = false
-        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+        isDrawingStroke = false; activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
         val dirty = brushEngine.endStroke()
-        val label = when (effectiveStrokeTool) {
-            DrawingTool.ERASER -> "Eraser Stroke"
-            DrawingTool.SMUDGE -> "Smudge Stroke"
-            else -> brushConfig.preset.name
+        if (quickMaskBitmap == null) {
+            val label = when (effectiveStrokeTool) {
+                DrawingTool.ERASER -> "Eraser"
+                DrawingTool.SMUDGE -> "Smudge"
+                DrawingTool.CLONE_STAMP -> "Clone Stamp"
+                DrawingTool.SPOT_HEAL -> "Spot Healing"
+                DrawingTool.DODGE -> "Dodge"
+                DrawingTool.BURN -> "Burn"
+                DrawingTool.SPONGE -> "Sponge"
+                DrawingTool.BLUR_BRUSH -> "Blur Brush"
+                DrawingTool.SHARPEN_BRUSH -> "Sharpen Brush"
+                else -> brushConfig.preset.name
+            }
+            if (quickShapeSnapped) doc.commitStrokeUndoCapture(Rect(0, 0, doc.width, doc.height), label = "QuickShape")
+            else doc.commitStrokeUndoCapture(dirty, label = label)
+            onDocumentMutated?.invoke()
         }
-        if (quickShapeSnapped) {
-            doc.commitStrokeUndoCapture(Rect(0, 0, doc.width, doc.height), label = "QuickShape")
-        } else {
-            doc.commitStrokeUndoCapture(dirty, label = label)
-        }
-        rawStrokeSamples.clear()
-        quickShapeSnapped = false
-        onDocumentMutated?.invoke()
-        invalidate()
+        rawStrokeSamples.clear(); quickShapeSnapped = false; invalidate()
     }
 
     private fun abortCurrentStroke(doc: CanvasDocument) {
         mainHandler.removeCallbacks(quickShapeRunnable)
-        doc.restoreStrokeBackupToActiveLayer(brushEngine.endStroke())
-        doc.cancelStrokeUndoCapture()
-        isDrawingStroke = false
-        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
-        rawStrokeSamples.clear()
-        quickShapeSnapped = false
-        invalidate()
+        val dirty = brushEngine.endStroke()
+        if (quickMaskBitmap == null) {
+            doc.restoreStrokeBackupToActiveLayer(dirty)
+            doc.cancelStrokeUndoCapture()
+        }
+        isDrawingStroke = false; activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+        rawStrokeSamples.clear(); quickShapeSnapped = false; invalidate()
     }
 
     private fun extractSample(event: MotionEvent, pointerIndex: Int, historicalIndex: Int, isStylus: Boolean): StrokeSample {
@@ -1132,8 +1081,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             ori = event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, historicalIndex)
             timeMs = event.getHistoricalEventTime(historicalIndex)
         } else {
-            sx = event.getX(pointerIndex)
-            sy = event.getY(pointerIndex)
+            sx = event.getX(pointerIndex); sy = event.getY(pointerIndex)
             rawP = event.getPressure(pointerIndex)
             tilt = event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex)
             ori = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex)
@@ -1144,44 +1092,30 @@ class DrawingCanvasView @JvmOverloads constructor(
         return StrokeSample(cx, cy, p, if (isStylus) tilt else 0f, if (isStylus) ori else 0f, timeMs)
     }
 
-    // --- Two-Finger Navigation ---
-
     private fun beginTwoFingerNavigation(event: MotionEvent) {
-        isNavigating = true
-        navPointerId0 = event.getPointerId(0)
-        navPointerId1 = event.getPointerId(1)
-        val x0 = event.getX(0); val y0 = event.getY(0)
-        val x1 = event.getX(1); val y1 = event.getY(1)
-        navPrevMidX = (x0 + x1) * 0.5f
-        navPrevMidY = (y0 + y1) * 0.5f
-        navPrevSpan = max(10f, hypot(x1 - x0, y1 - y0))
-        navPrevAngle = atan2(y1 - y0, x1 - x0)
+        isNavigating = true; navPointerId0 = event.getPointerId(0); navPointerId1 = event.getPointerId(1)
+        val x0 = event.getX(0); val y0 = event.getY(0); val x1 = event.getX(1); val y1 = event.getY(1)
+        navPrevMidX = (x0 + x1) * 0.5f; navPrevMidY = (y0 + y1) * 0.5f
+        navPrevSpan = max(10f, hypot(x1 - x0, y1 - y0)); navPrevAngle = atan2(y1 - y0, x1 - x0)
     }
 
     private fun updateTwoFingerNavigation(event: MotionEvent) {
-        val i0 = event.findPointerIndex(navPointerId0)
-        val i1 = event.findPointerIndex(navPointerId1)
+        val i0 = event.findPointerIndex(navPointerId0); val i1 = event.findPointerIndex(navPointerId1)
         if (i0 < 0 || i1 < 0) return
-        val x0 = event.getX(i0); val y0 = event.getY(i0)
-        val x1 = event.getX(i1); val y1 = event.getY(i1)
+        val x0 = event.getX(i0); val y0 = event.getY(i0); val x1 = event.getX(i1); val y1 = event.getY(i1)
         val midX = (x0 + x1) * 0.5f; val midY = (y0 + y1) * 0.5f
-        val span = max(10f, hypot(x1 - x0, y1 - y0))
-        val angle = atan2(y1 - y0, x1 - x0)
-
+        val span = max(10f, hypot(x1 - x0, y1 - y0)); val angle = atan2(y1 - y0, x1 - x0)
         val currentScale = getCurrentScale()
         val nextScale = (currentScale * (span / navPrevSpan)).coerceIn(0.12f, 24f)
-        val scaleFactor = nextScale / currentScale
-
         var dAngleDeg = Math.toDegrees((angle - navPrevAngle).toDouble()).toFloat()
         if (dAngleDeg > 180f) dAngleDeg -= 360f
         if (dAngleDeg < -180f) dAngleDeg += 360f
 
         viewMatrix.postTranslate(midX - navPrevMidX, midY - navPrevMidY)
-        viewMatrix.postScale(scaleFactor, scaleFactor, midX, midY)
+        viewMatrix.postScale(nextScale / currentScale, nextScale / currentScale, midX, midY)
         viewMatrix.postRotate(dAngleDeg, midX, midY)
-
-        navPrevMidX = midX; navPrevMidY = midY
-        navPrevSpan = span; navPrevAngle = angle
+        navPrevMidX = midX; navPrevMidY = midY; navPrevSpan = span; navPrevAngle = angle
+        notifyZoomChanged()
         invalidate()
     }
 
@@ -1189,30 +1123,23 @@ class DrawingCanvasView @JvmOverloads constructor(
         val rot = getCurrentRotationDegrees()
         for (target in floatArrayOf(0f, 90f, 180f, -90f, -180f)) {
             val diff = target - rot
-            if (abs(diff) in 0.1f..5.5f) {
-                viewMatrix.postRotate(diff, width * 0.5f, height * 0.5f)
-                invalidate()
-                break
-            }
+            if (abs(diff) in 0.1f..5.5f) { viewMatrix.postRotate(diff, width * 0.5f, height * 0.5f); invalidate(); break }
         }
     }
 
     private fun startEyedropper(sx: Float, sy: Float, pointerId: Int, doc: CanvasDocument) {
-        isEyedropperActive = true
-        eyedropperPointerId = pointerId
-        eyedropperOldColor = activeColor
+        isEyedropperActive = true; eyedropperPointerId = pointerId; eyedropperOldColor = activeColor
         updateEyedropper(sx, sy, doc)
     }
 
     private fun updateEyedropper(sx: Float, sy: Float, doc: CanvasDocument) {
-        eyedropperScreenX = sx
-        eyedropperScreenY = sy
+        eyedropperScreenX = sx; eyedropperScreenY = sy
         val (cx, cy) = screenToCanvas(sx, sy)
         eyedropperSampledColor = doc.sampleColorAt(cx.roundToInt(), cy.roundToInt())
         invalidate()
     }
 
-    // --- Rendering ---
+    // --- Drawing ---
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -1224,52 +1151,57 @@ class DrawingCanvasView @JvmOverloads constructor(
         canvas.save()
         canvas.concat(viewMatrix)
 
-        val w = doc.width.toFloat()
-        val h = doc.height.toFloat()
+        val w = doc.width.toFloat(); val h = doc.height.toFloat()
         val invScale = 1f / getCurrentScale()
-        val shadowOffset = 10f * invScale
+        val shadowOffset = 8f * invScale
         canvasBoundsRect.set(shadowOffset, shadowOffset, w + shadowOffset, h + shadowOffset)
         canvas.drawRect(canvasBoundsRect, canvasShadowPaint)
 
-        if (!doc.backgroundVisible) {
-            canvas.drawRect(0f, 0f, w, h, checkerPaint)
-        }
-
+        if (!doc.backgroundVisible) canvas.drawRect(0f, 0f, w, h, checkerPaint)
         canvas.drawBitmap(doc.compositeBitmap, 0f, 0f, canvasBitmapPaint)
 
-        // Live Transform floating preview & handles
-        if (isTransformPending && transformFloatingBmp != null) {
-            drawTransformOverlay(canvas, invScale)
+        // Photoshop Quick Mask rubylith red overlay
+        quickMaskBitmap?.takeIf { !it.isRecycled }?.let { qm ->
+            canvas.drawBitmap(qm, 0f, 0f, quickMaskOverlayPaint)
         }
 
-        // Crisp artboard frame
+        if (isTransformPending && transformFloatingBmp != null) drawTransformOverlay(canvas, invScale)
+
         canvasBorderPaint.strokeWidth = 1.5f * invScale
         canvas.drawRect(0f, 0f, w, h, canvasBorderPaint)
-
-        // Drawing Guides & Symmetry Axes
         drawGuidesOverlay(canvas, w, h, invScale)
 
-        // Live Drag Tool Preview (Marquee, Lasso, Shape, Gradient)
-        if (isDraggingTool) {
-            drawActiveDragPreview(canvas, invScale)
+        // Clone Stamp source crosshair reticle
+        if (activeTool == DrawingTool.CLONE_STAMP && brushEngine.hasCloneSource) {
+            val sx = if (isDrawingStroke) brushEngine.liveCloneSampleX else brushEngine.cloneSourceX
+            val sy = if (isDrawingStroke) brushEngine.liveCloneSampleY else brushEngine.cloneSourceY
+            val arm = 16f * invScale
+            handleStrokePaint.strokeWidth = 2.2f * invScale
+            canvas.drawCircle(sx, sy, arm * 0.65f, handleStrokePaint)
+            canvas.drawLine(sx - arm, sy, sx + arm, sy, handleStrokePaint)
+            canvas.drawLine(sx, sy - arm, sx, sy + arm, handleStrokePaint)
         }
 
-        // Animated Marching Ants Selection
-        selectionManager.selectionPath?.let { selPath ->
-            drawMarchingAnts(canvas, selPath, invScale)
+        // Polygonal Lasso in-progress vertices
+        if (activeTool == DrawingTool.POLY_LASSO && polyLassoPoints.isNotEmpty()) {
+            previewPath.reset()
+            previewPath.moveTo(polyLassoPoints[0].first, polyLassoPoints[0].second)
+            for (i in 1 until polyLassoPoints.size) previewPath.lineTo(polyLassoPoints[i].first, polyLassoPoints[i].second)
+            drawMarchingAnts(canvas, previewPath, invScale)
+            val r = 6f * invScale
+            for ((px, py) in polyLassoPoints) {
+                canvas.drawCircle(px, py, r, handleFillPaint)
+                canvas.drawCircle(px, py, r, handleStrokePaint)
+            }
         }
 
-        // Interactive Rule-of-Thirds Crop Overlay
-        if (activeTool == DrawingTool.CROP) {
-            drawCropOverlay(canvas, w, h, invScale)
-        }
+        if (isDraggingTool) drawActiveDragPreview(canvas, invScale)
+        selectionManager.selectionPath?.let { drawMarchingAnts(canvas, it, invScale) }
+        if (activeTool == DrawingTool.CROP) drawCropOverlay(canvas, w, h, invScale)
 
         canvas.restore()
 
-        // Stylus Hover Cursor
-        if (isHovering && preferences.showHoverCursor && !isDrawingStroke &&
-            (activeTool == DrawingTool.BRUSH || activeTool == DrawingTool.ERASER || activeTool == DrawingTool.SMUDGE)
-        ) {
+        if (isHovering && preferences.showHoverCursor && !isDrawingStroke && activeTool.isPixelBrushTool) {
             val radiusPx = (brushConfig.size * 0.5f * getCurrentScale()).coerceIn(3f, 400f)
             canvas.drawCircle(hoverScreenX, hoverScreenY, radiusPx, hoverCursorInnerPaint)
             canvas.drawCircle(hoverScreenX, hoverScreenY, radiusPx + 1f, hoverCursorOuterPaint)
@@ -1280,9 +1212,7 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     private fun drawTransformOverlay(canvas: Canvas, invScale: Float) {
         val m = buildCurrentTransformMatrix()
-        transformFloatingBmp?.let { bmp ->
-            canvas.drawBitmap(bmp, m, canvasBitmapPaint)
-        }
+        transformFloatingBmp?.let { canvas.drawBitmap(it, m, canvasBitmapPaint) }
         val pts = floatArrayOf(
             transformBaseRect.left, transformBaseRect.top,
             transformBaseRect.right, transformBaseRect.top,
@@ -1292,15 +1222,12 @@ class DrawingCanvasView @JvmOverloads constructor(
             transformBaseRect.centerX(), transformBaseRect.top - 52f * invScale
         )
         m.mapPoints(pts)
-
         handleStrokePaint.strokeWidth = 2.2f * invScale
         canvas.drawLine(pts[0], pts[1], pts[2], pts[3], handleStrokePaint)
         canvas.drawLine(pts[2], pts[3], pts[4], pts[5], handleStrokePaint)
         canvas.drawLine(pts[4], pts[5], pts[6], pts[7], handleStrokePaint)
         canvas.drawLine(pts[6], pts[7], pts[0], pts[1], handleStrokePaint)
-        // Rotation stem + knob
         canvas.drawLine(pts[8], pts[9], pts[10], pts[11], handleStrokePaint)
-
         val r = 10f * invScale
         for (k in 0 until 4) {
             canvas.drawCircle(pts[k * 2], pts[k * 2 + 1], r, handleFillPaint)
@@ -1313,64 +1240,38 @@ class DrawingCanvasView @JvmOverloads constructor(
     private fun drawActiveDragPreview(canvas: Canvas, invScale: Float) {
         val rect = RectF(min(dragStartX, dragCurrX), min(dragStartY, dragCurrY), max(dragStartX, dragCurrX), max(dragStartY, dragCurrY))
         when (activeTool) {
-            DrawingTool.MARQUEE_RECT -> {
-                previewPath.reset()
-                previewPath.addRect(rect, Path.Direction.CW)
+            DrawingTool.MARQUEE_RECT -> { previewPath.reset(); previewPath.addRect(rect, Path.Direction.CW); drawMarchingAnts(canvas, previewPath, invScale) }
+            DrawingTool.MARQUEE_ELLIPSE -> { previewPath.reset(); previewPath.addOval(rect, Path.Direction.CW); drawMarchingAnts(canvas, previewPath, invScale) }
+            DrawingTool.LASSO -> if (lassoPoints.size >= 2) {
+                previewPath.reset(); previewPath.moveTo(lassoPoints[0].first, lassoPoints[0].second)
+                for (i in 1 until lassoPoints.size) previewPath.lineTo(lassoPoints[i].first, lassoPoints[i].second)
                 drawMarchingAnts(canvas, previewPath, invScale)
-            }
-            DrawingTool.MARQUEE_ELLIPSE -> {
-                previewPath.reset()
-                previewPath.addOval(rect, Path.Direction.CW)
-                drawMarchingAnts(canvas, previewPath, invScale)
-            }
-            DrawingTool.LASSO -> {
-                if (lassoPoints.size >= 2) {
-                    previewPath.reset()
-                    previewPath.moveTo(lassoPoints[0].first, lassoPoints[0].second)
-                    for (i in 1 until lassoPoints.size) previewPath.lineTo(lassoPoints[i].first, lassoPoints[i].second)
-                    drawMarchingAnts(canvas, previewPath, invScale)
-                }
             }
             DrawingTool.GRADIENT -> {
                 handleStrokePaint.strokeWidth = 2.5f * invScale
                 canvas.drawLine(dragStartX, dragStartY, dragCurrX, dragCurrY, handleStrokePaint)
                 val r = 10f * invScale
-                loupeFillPaint.color = activeColor
-                canvas.drawCircle(dragStartX, dragStartY, r, loupeFillPaint)
+                loupeFillPaint.color = activeColor; canvas.drawCircle(dragStartX, dragStartY, r, loupeFillPaint)
                 canvas.drawCircle(dragStartX, dragStartY, r, handleStrokePaint)
                 loupeFillPaint.color = if (gradientConfig.toTransparent) Color.TRANSPARENT else secondaryColor
                 canvas.drawCircle(dragCurrX, dragCurrY, r, loupeFillPaint)
                 canvas.drawCircle(dragCurrX, dragCurrY, r, handleStrokePaint)
             }
             DrawingTool.SHAPE -> {
-                val pFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = activeColor
-                    alpha = 180
-                    style = Paint.Style.FILL
-                }
+                val pFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = activeColor; alpha = 180; style = Paint.Style.FILL }
                 val pStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = if (shapeConfig.kind == ShapeKind.LINE || shapeConfig.kind == ShapeKind.ARROW) activeColor else secondaryColor
-                    style = Paint.Style.STROKE
-                    strokeWidth = shapeConfig.strokeWidth
-                    strokeCap = Paint.Cap.ROUND
+                    style = Paint.Style.STROKE; strokeWidth = shapeConfig.strokeWidth; strokeCap = Paint.Cap.ROUND
                 }
                 when (shapeConfig.kind) {
-                    ShapeKind.RECTANGLE -> {
-                        if (shapeConfig.fillEnabled) canvas.drawRect(rect, pFill)
-                        if (shapeConfig.strokeEnabled) canvas.drawRect(rect, pStroke)
-                    }
+                    ShapeKind.RECTANGLE -> { if (shapeConfig.fillEnabled) canvas.drawRect(rect, pFill); if (shapeConfig.strokeEnabled) canvas.drawRect(rect, pStroke) }
                     ShapeKind.ROUNDED_RECT -> {
                         val cr = shapeConfig.cornerRadius.coerceAtMost(min(rect.width(), rect.height()) * 0.5f)
                         if (shapeConfig.fillEnabled) canvas.drawRoundRect(rect, cr, cr, pFill)
                         if (shapeConfig.strokeEnabled) canvas.drawRoundRect(rect, cr, cr, pStroke)
                     }
-                    ShapeKind.ELLIPSE -> {
-                        if (shapeConfig.fillEnabled) canvas.drawOval(rect, pFill)
-                        if (shapeConfig.strokeEnabled) canvas.drawOval(rect, pStroke)
-                    }
-                    ShapeKind.LINE, ShapeKind.ARROW -> {
-                        canvas.drawLine(dragStartX, dragStartY, dragCurrX, dragCurrY, pStroke)
-                    }
+                    ShapeKind.ELLIPSE -> { if (shapeConfig.fillEnabled) canvas.drawOval(rect, pFill); if (shapeConfig.strokeEnabled) canvas.drawOval(rect, pStroke) }
+                    ShapeKind.LINE, ShapeKind.ARROW -> canvas.drawLine(dragStartX, dragStartY, dragCurrX, dragCurrY, pStroke)
                 }
             }
             else -> Unit
@@ -1379,45 +1280,29 @@ class DrawingCanvasView @JvmOverloads constructor(
 
     private fun drawMarchingAnts(canvas: Canvas, path: Path, invScale: Float) {
         val dash = 8f * invScale
-        antsDarkPaint.strokeWidth = 2.0f * invScale
-        antsDarkPaint.pathEffect = null
+        antsDarkPaint.strokeWidth = 2.0f * invScale; antsDarkPaint.pathEffect = null
         canvas.drawPath(path, antsDarkPaint)
-
         antsLightPaint.strokeWidth = 2.0f * invScale
         antsLightPaint.pathEffect = DashPathEffect(floatArrayOf(dash, dash), antsPhase * invScale)
         canvas.drawPath(path, antsLightPaint)
     }
 
     private fun drawCropOverlay(canvas: Canvas, w: Float, h: Float, invScale: Float) {
-        // Dim outside crop area
         canvas.drawRect(0f, 0f, w, cropRect.top, cropDimPaint)
         canvas.drawRect(0f, cropRect.bottom, w, h, cropDimPaint)
         canvas.drawRect(0f, cropRect.top, cropRect.left, cropRect.bottom, cropDimPaint)
         canvas.drawRect(cropRect.right, cropRect.top, w, cropRect.bottom, cropDimPaint)
-
-        // Rule of thirds grid inside crop rect
-        gridLinePaint.color = 0x88FFFFFF.toInt()
-        gridLinePaint.strokeWidth = 1.2f * invScale
-        val thirdW = cropRect.width() / 3f
-        val thirdH = cropRect.height() / 3f
-        canvas.drawLine(cropRect.left + thirdW, cropRect.top, cropRect.left + thirdW, cropRect.bottom, gridLinePaint)
-        canvas.drawLine(cropRect.left + thirdW * 2f, cropRect.top, cropRect.left + thirdW * 2f, cropRect.bottom, gridLinePaint)
-        canvas.drawLine(cropRect.left, cropRect.top + thirdH, cropRect.right, cropRect.top + thirdH, gridLinePaint)
-        canvas.drawLine(cropRect.left, cropRect.top + thirdH * 2f, cropRect.right, cropRect.top + thirdH * 2f, gridLinePaint)
-
-        // Crisp crop border & corner handles
+        gridLinePaint.color = 0x88FFFFFF.toInt(); gridLinePaint.strokeWidth = 1.2f * invScale
+        val tw = cropRect.width() / 3f; val th = cropRect.height() / 3f
+        canvas.drawLine(cropRect.left + tw, cropRect.top, cropRect.left + tw, cropRect.bottom, gridLinePaint)
+        canvas.drawLine(cropRect.left + tw * 2f, cropRect.top, cropRect.left + tw * 2f, cropRect.bottom, gridLinePaint)
+        canvas.drawLine(cropRect.left, cropRect.top + th, cropRect.right, cropRect.top + th, gridLinePaint)
+        canvas.drawLine(cropRect.left, cropRect.top + th * 2f, cropRect.right, cropRect.top + th * 2f, gridLinePaint)
         handleStrokePaint.strokeWidth = 2.5f * invScale
         canvas.drawRect(cropRect, handleStrokePaint)
         val r = 12f * invScale
-        val corners = listOf(
-            cropRect.left to cropRect.top,
-            cropRect.right to cropRect.top,
-            cropRect.right to cropRect.bottom,
-            cropRect.left to cropRect.bottom
-        )
-        for ((hx, hy) in corners) {
-            canvas.drawCircle(hx, hy, r, handleFillPaint)
-            canvas.drawCircle(hx, hy, r, handleStrokePaint)
+        for ((hx, hy) in listOf(cropRect.left to cropRect.top, cropRect.right to cropRect.top, cropRect.right to cropRect.bottom, cropRect.left to cropRect.bottom)) {
+            canvas.drawCircle(hx, hy, r, handleFillPaint); canvas.drawCircle(hx, hy, r, handleStrokePaint)
         }
     }
 
@@ -1426,32 +1311,26 @@ class DrawingCanvasView @JvmOverloads constructor(
         val alphaInt = (preferences.guideOpacity.coerceIn(0.1f, 0.9f) * 255f).toInt()
         when (guideMode) {
             DrawingGuideMode.GRID_2D -> {
-                gridLinePaint.color = 0xFF94A3B8.toInt()
-                gridLinePaint.alpha = alphaInt
-                gridLinePaint.strokeWidth = 1.2f * invScale
+                gridLinePaint.color = 0xFF94A3B8.toInt(); gridLinePaint.alpha = alphaInt; gridLinePaint.strokeWidth = 1.2f * invScale
                 val step = preferences.gridSpacingPx.coerceIn(32, 512).toFloat()
                 var x = step; while (x < w) { canvas.drawLine(x, 0f, x, h, gridLinePaint); x += step }
                 var y = step; while (y < h) { canvas.drawLine(0f, y, w, y, gridLinePaint); y += step }
             }
             DrawingGuideMode.SYMMETRY_VERTICAL -> {
-                guideLinePaint.alpha = max(140, alphaInt)
-                guideLinePaint.strokeWidth = 2.2f * invScale
+                guideLinePaint.alpha = max(140, alphaInt); guideLinePaint.strokeWidth = 2.2f * invScale
                 canvas.drawLine(w * 0.5f, 0f, w * 0.5f, h, guideLinePaint)
             }
             DrawingGuideMode.SYMMETRY_HORIZONTAL -> {
-                guideLinePaint.alpha = max(140, alphaInt)
-                guideLinePaint.strokeWidth = 2.2f * invScale
+                guideLinePaint.alpha = max(140, alphaInt); guideLinePaint.strokeWidth = 2.2f * invScale
                 canvas.drawLine(0f, h * 0.5f, w, h * 0.5f, guideLinePaint)
             }
             DrawingGuideMode.SYMMETRY_QUADRANT -> {
-                guideLinePaint.alpha = max(140, alphaInt)
-                guideLinePaint.strokeWidth = 2.2f * invScale
+                guideLinePaint.alpha = max(140, alphaInt); guideLinePaint.strokeWidth = 2.2f * invScale
                 canvas.drawLine(w * 0.5f, 0f, w * 0.5f, h, guideLinePaint)
                 canvas.drawLine(0f, h * 0.5f, w, h * 0.5f, guideLinePaint)
             }
             DrawingGuideMode.SYMMETRY_RADIAL -> {
-                guideLinePaint.alpha = max(130, alphaInt)
-                guideLinePaint.strokeWidth = 2f * invScale
+                guideLinePaint.alpha = max(130, alphaInt); guideLinePaint.strokeWidth = 2f * invScale
                 val cx = w * 0.5f; val cy = h * 0.5f; val len = hypot(w, h)
                 for (k in 0 until 4) {
                     val ang = (PI * k / 4.0).toFloat()
@@ -1468,67 +1347,44 @@ class DrawingCanvasView @JvmOverloads constructor(
         val offsetY = if (eyedropperScreenY > radius * 2.6f) -radius * 1.9f else radius * 1.9f
         val cx = eyedropperScreenX.coerceIn(radius + 12f, width - radius - 12f)
         val cy = (eyedropperScreenY + offsetY).coerceIn(radius + 12f, height - radius - 12f)
-
-        loupeStrokePaint.color = 0x99000000.toInt()
-        loupeStrokePaint.strokeWidth = 14f * density
+        loupeStrokePaint.color = 0x99000000.toInt(); loupeStrokePaint.strokeWidth = 14f * density
         canvas.drawCircle(cx, cy, radius, loupeStrokePaint)
-
         val ringRect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
         loupeStrokePaint.strokeWidth = 10f * density
-        loupeStrokePaint.color = eyedropperSampledColor
-        canvas.drawArc(ringRect, 180f, 180f, false, loupeStrokePaint)
-        loupeStrokePaint.color = eyedropperOldColor
-        canvas.drawArc(ringRect, 0f, 180f, false, loupeStrokePaint)
-
-        loupeStrokePaint.color = Color.WHITE
-        loupeStrokePaint.strokeWidth = 1.8f * density
+        loupeStrokePaint.color = eyedropperSampledColor; canvas.drawArc(ringRect, 180f, 180f, false, loupeStrokePaint)
+        loupeStrokePaint.color = eyedropperOldColor; canvas.drawArc(ringRect, 0f, 180f, false, loupeStrokePaint)
+        loupeStrokePaint.color = Color.WHITE; loupeStrokePaint.strokeWidth = 1.8f * density
         canvas.drawCircle(cx, cy, radius + 5f * density, loupeStrokePaint)
-
-        loupeFillPaint.color = Color.WHITE
-        canvas.drawCircle(eyedropperScreenX, eyedropperScreenY, 4f * density, loupeFillPaint)
-        loupeStrokePaint.color = Color.BLACK
-        loupeStrokePaint.strokeWidth = 1.5f * density
+        loupeFillPaint.color = Color.WHITE; canvas.drawCircle(eyedropperScreenX, eyedropperScreenY, 4f * density, loupeFillPaint)
+        loupeStrokePaint.color = Color.BLACK; loupeStrokePaint.strokeWidth = 1.5f * density
         canvas.drawCircle(eyedropperScreenX, eyedropperScreenY, 4f * density, loupeStrokePaint)
     }
 
     private fun computeContentBounds(bmp: Bitmap): RectF? {
-        val w = bmp.width
-        val h = bmp.height
-        val step = max(1, min(w, h) / 256)
-        val pixels = IntArray(w * h)
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        val w = bmp.width; val h = bmp.height; val step = max(1, min(w, h) / 256)
+        val pixels = IntArray(w * h); bmp.getPixels(pixels, 0, w, 0, 0, w, h)
         var minX = w; var minY = h; var maxX = -1; var maxY = -1
         var y = 0
         while (y < h) {
-            val row = y * w
-            var x = 0
+            val row = y * w; var x = 0
             while (x < w) {
                 if (((pixels[row + x] ushr 24) and 0xFF) > 8) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
+                    if (x < minX) minX = x; if (x > maxX) maxX = x
+                    if (y < minY) minY = y; if (y > maxY) maxY = y
                 }
                 x += step
             }
             y += step
         }
-        return if (maxX > minX && maxY > minY) {
-            RectF(
-                max(0, minX - step).toFloat(),
-                max(0, minY - step).toFloat(),
-                min(w, maxX + step).toFloat(),
-                min(h, maxY + step).toFloat()
-            )
-        } else null
+        return if (maxX > minX && maxY > minY) RectF(max(0, minX - step).toFloat(), max(0, minY - step).toFloat(), min(w, maxX + step).toFloat(), min(h, maxY + step).toFloat()) else null
     }
 
     private fun createCheckerboardPaint(): Paint {
-        val tile = 32
+        val tile = 24
         val bmp = Bitmap.createBitmap(tile * 2, tile * 2, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
-        val p1 = Paint().apply { color = 0xFF2B2B32.toInt() }
-        val p2 = Paint().apply { color = 0xFF3A3A44.toInt() }
+        val p1 = Paint().apply { color = 0xFFCCCCCC.toInt() }
+        val p2 = Paint().apply { color = 0xFFFFFFFF.toInt() }
         c.drawRect(0f, 0f, tile.toFloat(), tile.toFloat(), p1)
         c.drawRect(tile.toFloat(), tile.toFloat(), tile * 2f, tile * 2f, p1)
         c.drawRect(tile.toFloat(), 0f, tile * 2f, tile.toFloat(), p2)

@@ -89,17 +89,17 @@ fun RightInspectorPanel(
 ) {
     Column(
         modifier = modifier
-            .width(316.dp)
+            .width(304.dp)
             .fillMaxHeight()
-            .background(Color(0xFF18191E))
+            .background(FzColors.PanelSurface)
             .border(width = 1.dp, color = FzColors.Hairline)
     ) {
         // Tab bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF141519))
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+                .background(FzColors.MenuBarBg)
+                .padding(horizontal = 6.dp, vertical = 5.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             val tabIcons = listOf(

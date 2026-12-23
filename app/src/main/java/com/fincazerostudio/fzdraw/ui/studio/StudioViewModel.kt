@@ -146,7 +146,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var palettes by mutableStateOf<List<ColorPalette>>(emptyList())
         private set
 
-    // Docked Right Inspector & Popovers
+    // Docked Right Inspector, Photoshop Left Toolbar & Popovers
+    var isTwoColumnToolbar by mutableStateOf(true)
+    var slotActiveTools by mutableStateOf(
+        com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots.all.associate { it.id to it.tools.first() }
+    )
+        private set
+    var isPickingCloneSource by mutableStateOf(false)
+    var zoomOutMode by mutableStateOf(false)
+    var spongeMode by mutableStateOf(com.fincazerostudio.fzdraw.model.SpongeMode.SATURATE)
+    var viewportZoomPercent by mutableIntStateOf(100)
+    var quickMaskMode by mutableStateOf(false)
+        private set
+    var quickMaskBitmap by mutableStateOf<Bitmap?>(null)
+        private set
+
     var isRightInspectorOpen by mutableStateOf(true)
     var inspectorTab by mutableStateOf(InspectorTab.LAYERS)
     var activePopover by mutableStateOf(ActivePopover.NONE)
@@ -169,7 +183,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     val brushPreviews: Map<String, Bitmap> by lazy {
         BuiltInBrushes.all.associate { preset ->
-            preset.id to brushEngine.renderBrushPreview(preset, 360, 76, 0xFFF3F4F6.toInt())
+            preset.id to brushEngine.renderBrushPreview(preset, 360, 76, 0xFFEBEBEB.toInt())
         }
     }
 
@@ -370,6 +384,71 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun selectTool(tool: DrawingTool) {
         activeTool = tool
         activePopover = ActivePopover.NONE
+        // Remember chosen sub-tool in its Photoshop toolbar slot
+        val slot = com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots.all.firstOrNull { tool in it.tools }
+        if (slot != null && slotActiveTools[slot.id] != tool) {
+            slotActiveTools = slotActiveTools + (slot.id to tool)
+        }
+        if (tool == DrawingTool.CLONE_STAMP && !brushEngine.hasCloneSource) {
+            isPickingCloneSource = true
+            showHud("Clone Stamp: Tap canvas to set source point")
+        }
+    }
+
+    fun updateSpongeMode(mode: com.fincazerostudio.fzdraw.model.SpongeMode) {
+        spongeMode = mode
+        brushEngine.spongeMode = mode
+    }
+
+    fun toggleQuickMaskMode() {
+        val doc = document ?: return
+        if (!quickMaskMode) {
+            val qm = Bitmap.createBitmap(doc.width, doc.height, Bitmap.Config.ARGB_8888)
+            // Seed existing selection into Quick Mask if present
+            selectionManager.selectionPath?.let { p ->
+                val c = android.graphics.Canvas(qm)
+                c.drawPath(p, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = 0xFFE53935.toInt()
+                })
+            }
+            quickMaskBitmap?.let { if (!it.isRecycled) it.recycle() }
+            quickMaskBitmap = qm
+            quickMaskMode = true
+            if (!activeTool.isPixelBrushTool) selectTool(DrawingTool.BRUSH)
+            showHud("Quick Mask ON — Paint selection in red, tap Q to finish")
+        } else {
+            val qm = quickMaskBitmap
+            if (qm != null && !qm.isRecycled) {
+                selectionManager.applyFromQuickMaskBitmap(qm)
+                qm.recycle()
+            }
+            quickMaskBitmap = null
+            quickMaskMode = false
+            notifySelectionChanged()
+            showHud(if (hasSelection) "Quick Mask → Selection" else "Quick Mask OFF")
+        }
+        canvasRevision++
+    }
+
+    fun flattenImage() {
+        val doc = document ?: return
+        if (doc.layers.size <= 1) return
+        clearPendingAdjustmentsPreview()
+        val flat = doc.exportFlattenedBitmap(includeBackground = doc.backgroundVisible)
+        val newDoc = CanvasDocument(
+            id = doc.id,
+            title = doc.title,
+            width = doc.width,
+            height = doc.height,
+            backgroundColor = doc.backgroundColor,
+            backgroundVisible = doc.backgroundVisible,
+            initialLayers = listOf(DrawingLayer(LayerState(name = "Background"), flat))
+        )
+        doc.recycle()
+        document = newDoc
+        syncDocumentState()
+        scheduleAutosave()
+        showHud("Flattened Image")
     }
 
     fun selectBrushPreset(preset: BrushPreset) {

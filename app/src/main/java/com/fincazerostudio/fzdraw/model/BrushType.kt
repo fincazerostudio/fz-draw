@@ -1,6 +1,8 @@
 package com.fincazerostudio.fzdraw.model
 
 enum class BrushKind {
+    HARD_ROUND,
+    SOFT_ROUND,
     PENCIL_6B,
     STUDIO_INK,
     TECHNICAL_PEN,
@@ -21,25 +23,63 @@ data class BrushPreset(
     val minSize: Float,
     val maxSize: Float,
     val defaultOpacity: Float,
-    val spacing: Float,            // Fraction of brush diameter between stamps (0.04..0.5)
-    val streamline: Float,         // 0f = raw, 0.85f = strong stroke smoothing
-    val pressureSizeStrength: Float,    // 0..1 how strongly pressure scales radius
-    val pressureOpacityStrength: Float, // 0..1 how strongly pressure scales alpha
-    val tiltWidthMultiplier: Float,     // Extra width multiplier when stylus tilts
-    val tiltSoftensOpacity: Float,      // Opacity attenuation on heavy tilt (pencil shading)
-    val hardness: Float,           // 0 = ultra-soft radial, 1 = crisp edge
-    val grainAmount: Float,        // 0..1 procedural paper/bristle texture
-    val nibAspectRatio: Float = 1f,     // < 1f for flat/chisel calligraphy nibs
-    val fixedNibAngleDeg: Float = 35f,  // Base nib angle for calligraphy/marker
-    val scatter: Float = 0f        // Subtle organic jitter for pencil/watercolor
+    val spacing: Float,
+    val streamline: Float,
+    val pressureSizeStrength: Float,
+    val pressureOpacityStrength: Float,
+    val tiltWidthMultiplier: Float,
+    val tiltSoftensOpacity: Float,
+    val hardness: Float,
+    val grainAmount: Float,
+    val nibAspectRatio: Float = 1f,
+    val fixedNibAngleDeg: Float = 35f,
+    val scatter: Float = 0f
 )
 
 object BuiltInBrushes {
     val all: List<BrushPreset> = listOf(
         BrushPreset(
+            id = "hard_round_ps",
+            name = "Hard Round Pressure",
+            category = "General",
+            description = "Classic Photoshop Hard Round with stylus pressure size",
+            kind = BrushKind.HARD_ROUND,
+            defaultSize = 26f,
+            minSize = 1f,
+            maxSize = 320f,
+            defaultOpacity = 1.0f,
+            spacing = 0.06f,
+            streamline = 0.25f,
+            pressureSizeStrength = 0.85f,
+            pressureOpacityStrength = 0.12f,
+            tiltWidthMultiplier = 1.1f,
+            tiltSoftensOpacity = 0f,
+            hardness = 0.95f,
+            grainAmount = 0f
+        ),
+        BrushPreset(
+            id = "soft_round_ps",
+            name = "Soft Round Pressure",
+            category = "General",
+            description = "Classic Photoshop Soft Round for masking, shading & retouching",
+            kind = BrushKind.SOFT_ROUND,
+            defaultSize = 72f,
+            minSize = 4f,
+            maxSize = 400f,
+            defaultOpacity = 0.85f,
+            spacing = 0.08f,
+            streamline = 0.20f,
+            pressureSizeStrength = 0.35f,
+            pressureOpacityStrength = 0.85f,
+            tiltWidthMultiplier = 1.25f,
+            tiltSoftensOpacity = 0.1f,
+            hardness = 0.15f,
+            grainAmount = 0f
+        ),
+        BrushPreset(
             id = "pencil_6b",
             name = "6B Pencil",
-            category = "Sketching",
+            category = "Dry Media",
             description = "Textured graphite that widens and shades softly when tilted",
             kind = BrushKind.PENCIL_6B,
             defaultSize = 18f,
@@ -98,11 +138,11 @@ object BuiltInBrushes {
             id = "soft_airbrush",
             name = "Soft Airbrush",
             category = "Airbrushing",
-            description = "Silky radial falloff for smooth shading, glow, and gradients",
+            description = "Ultra-silky radial falloff for smooth gradients and glow",
             kind = BrushKind.SOFT_AIRBRUSH,
-            defaultSize = 95f,
+            defaultSize = 110f,
             minSize = 8f,
-            maxSize = 360f,
+            maxSize = 400f,
             defaultOpacity = 0.55f,
             spacing = 0.10f,
             streamline = 0.25f,
@@ -116,7 +156,7 @@ object BuiltInBrushes {
         BrushPreset(
             id = "round_paint",
             name = "Round Acrylic",
-            category = "Painting",
+            category = "Wet Media",
             description = "Dense painterly brush with subtle bristle texture and buildup",
             kind = BrushKind.ROUND_PAINT,
             defaultSize = 48f,
@@ -135,7 +175,7 @@ object BuiltInBrushes {
         BrushPreset(
             id = "watercolor_wash",
             name = "Watercolor Wash",
-            category = "Painting",
+            category = "Wet Media",
             description = "Translucent layered pigment with soft wet-edge ring feel",
             kind = BrushKind.WATERCOLOR_WASH,
             defaultSize = 72f,
@@ -155,7 +195,7 @@ object BuiltInBrushes {
         BrushPreset(
             id = "calligraphy_nib",
             name = "Calligraphy Nib",
-            category = "Calligraphy",
+            category = "Special",
             description = "Angled chisel nib with thick downstrokes and hairline upstrokes",
             kind = BrushKind.CALLIGRAPHY_NIB,
             defaultSize = 36f,
@@ -176,7 +216,7 @@ object BuiltInBrushes {
         BrushPreset(
             id = "chisel_marker",
             name = "Chisel Marker",
-            category = "Inking",
+            category = "Special",
             description = "Translucent alcohol-style marker that deepens on overlap",
             kind = BrushKind.CHISEL_MARKER,
             defaultSize = 54f,
@@ -196,15 +236,15 @@ object BuiltInBrushes {
         )
     )
 
-    fun byId(id: String): BrushPreset = all.firstOrNull { it.id == id } ?: all[1]
+    fun byId(id: String): BrushPreset = all.firstOrNull { it.id == id } ?: all[0]
 }
 
 data class ActiveBrushConfig(
-    val preset: BrushPreset = BuiltInBrushes.all[1], // Studio Ink default
-    val size: Float = BuiltInBrushes.all[1].defaultSize,
-    val opacity: Float = BuiltInBrushes.all[1].defaultOpacity,
+    val preset: BrushPreset = BuiltInBrushes.all[0], // Photoshop Hard Round Pressure default
+    val size: Float = BuiltInBrushes.all[0].defaultSize,
+    val opacity: Float = BuiltInBrushes.all[0].defaultOpacity,
     val streamlineOverride: Float? = null,
-    val pressureCurve: Float = 1.0f, // 0.5 = lighter touch needed, 1.0 = linear, 1.8 = firmer press
+    val pressureCurve: Float = 1.0f,
     val tiltEnabled: Boolean = true
 ) {
     val effectiveStreamline: Float
