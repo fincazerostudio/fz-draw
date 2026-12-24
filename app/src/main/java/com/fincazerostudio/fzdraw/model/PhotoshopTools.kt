@@ -28,6 +28,7 @@ enum class DrawingTool(val label: String, val shortcut: String) {
     BLUR_BRUSH("Blur Tool", "R"),
     SHARPEN_BRUSH("Sharpen Tool", "R"),
     SMUDGE("Smudge Tool", "R"),
+    LIQUIFY("Liquify", "R"),
     DODGE("Dodge Tool", "O"),
     BURN("Burn Tool", "O"),
     SPONGE("Sponge Tool", "O"),
@@ -46,7 +47,14 @@ enum class DrawingTool(val label: String, val shortcut: String) {
             this == SELECTION_BRUSH ||
             this == SMUDGE || this == CLONE_STAMP || this == SPOT_HEAL ||
             this == DODGE || this == BURN || this == SPONGE ||
-            this == BLUR_BRUSH || this == SHARPEN_BRUSH
+            this == BLUR_BRUSH || this == SHARPEN_BRUSH || this == LIQUIFY
+}
+
+enum class LiquifyMode(val label: String) {
+    PUSH("Push"),
+    BLOAT("Bloat"),
+    PINCH("Pinch"),
+    TWIRL("Twirl")
 }
 
 /**
@@ -70,7 +78,7 @@ object PhotoshopToolbarSlots {
         PhotoshopToolSlot("history_brush", listOf(DrawingTool.HISTORY_BRUSH)),
         PhotoshopToolSlot("eraser", listOf(DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER, DrawingTool.MAGIC_ERASER)),
         PhotoshopToolSlot("fill", listOf(DrawingTool.GRADIENT, DrawingTool.FILL_BUCKET)),
-        PhotoshopToolSlot("focus", listOf(DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH, DrawingTool.SMUDGE)),
+        PhotoshopToolSlot("focus", listOf(DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH, DrawingTool.SMUDGE, DrawingTool.LIQUIFY)),
         PhotoshopToolSlot("toning", listOf(DrawingTool.DODGE, DrawingTool.BURN, DrawingTool.SPONGE)),
         PhotoshopToolSlot("pen", listOf(DrawingTool.PEN)),
         PhotoshopToolSlot("type", listOf(DrawingTool.TEXT)),
@@ -78,6 +86,12 @@ object PhotoshopToolbarSlots {
         PhotoshopToolSlot("hand", listOf(DrawingTool.HAND, DrawingTool.ROTATE_VIEW)),
         PhotoshopToolSlot("zoom", listOf(DrawingTool.ZOOM))
     )
+
+    /** The short list shown in Simple mode. */
+    val simple: List<PhotoshopToolSlot> = listOf(
+        DrawingTool.BRUSH, DrawingTool.ERASER, DrawingTool.SMUDGE, DrawingTool.FILL_BUCKET,
+        DrawingTool.EYEDROPPER, DrawingTool.LASSO, DrawingTool.MOVE, DrawingTool.TEXT
+    ).map { PhotoshopToolSlot("simple_${it.name}", listOf(it)) }
 }
 
 enum class SelectionCombineMode(val label: String) {

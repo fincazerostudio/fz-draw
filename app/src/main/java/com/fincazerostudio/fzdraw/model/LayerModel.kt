@@ -43,8 +43,30 @@ data class LayerState(
     val hasMask: Boolean = false,
     val maskEnabled: Boolean = true,
     val editingMask: Boolean = false,
-    val style: LayerStyle = LayerStyle()
+    val style: LayerStyle = LayerStyle(),
+    val groupId: String? = null,
+    /** Set while this layer is still editable text. Painting on it turns it into normal pixels. */
+    val text: TextLayerData? = null
 )
+
+/** A folder in the layer list. Its layers always sit next to each other in the stack. */
+data class LayerGroup(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "Folder",
+    val visible: Boolean = true,
+    val opacity: Float = 1f,
+    val collapsed: Boolean = false
+)
+
+/** What a text layer says, and how it's placed: [matrix] is the 9 numbers of an Android Matrix. */
+data class TextLayerData(
+    val text: String,
+    val color: Int,
+    val config: TextToolConfig,
+    val matrix: List<Float>
+) {
+    val layerName: String get() = "T: ${text.replace('\n', ' ').take(18)}"
+}
 
 data class CanvasPreset(
     val name: String,

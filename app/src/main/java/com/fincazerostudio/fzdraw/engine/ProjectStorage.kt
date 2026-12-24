@@ -13,17 +13,23 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import com.fincazerostudio.fzdraw.model.BrushKind
 import com.fincazerostudio.fzdraw.model.BrushPreset
 import com.fincazerostudio.fzdraw.model.ColorPalette
 import com.fincazerostudio.fzdraw.model.DefaultPalettes
 import com.fincazerostudio.fzdraw.model.Handedness
 import com.fincazerostudio.fzdraw.model.LayerBlendMode
+import com.fincazerostudio.fzdraw.model.LayerGroup
 import com.fincazerostudio.fzdraw.model.LayerState
 import com.fincazerostudio.fzdraw.model.LayerStyle
 import com.fincazerostudio.fzdraw.model.ProjectSummary
 import com.fincazerostudio.fzdraw.model.StudioPreferences
+import com.fincazerostudio.fzdraw.model.TextFontStyle
+import com.fincazerostudio.fzdraw.model.TextLayerData
+import com.fincazerostudio.fzdraw.model.TextToolConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -156,6 +162,8 @@ class ProjectStorage(private val context: Context) {
                     put("hasMask", hasMask)
                     put("maskEnabled", st.maskEnabled)
                     put("style", serializeStyle(st.style))
+                    if (st.groupId != null) put("groupId", st.groupId)
+                    if (st.text != null) put("text", serializeText(st.text))
                 }
             )
         }
@@ -168,6 +176,18 @@ class ProjectStorage(private val context: Context) {
             put("backgroundVisible", doc.backgroundVisible)
             put("updatedAt", now)
             put("layers", layersArray)
+            val used = doc.layers.mapNotNull { it.state.groupId }.toSet()
+            put("groups", JSONArray().apply {
+                doc.groups.filter { it.id in used }.forEach { g ->
+                    put(JSONObject().apply {
+                        put("id", g.id)
+                        put("name", g.name)
+                        put("visible", g.visible)
+                        put("opacity", g.opacity.toDouble())
+                        put("collapsed", g.collapsed)
+                    })
+                }
+            })
         }
         val summary = ProjectSummary(
             id = doc.id,
@@ -284,7 +304,10 @@ class ProjectStorage(private val context: Context) {
                 hasMask = decodedMask != null,
                 maskEnabled = lObj.optBoolean("maskEnabled", true),
                 editingMask = false,
-                style = parseStyle(lObj.optJSONObject("style"))
+                style = parseStyle(lObj.optJSONObject("style")),
+                groupId = lObj.optString("groupId").ifEmpty { null },
+                // Without its own pixels, text would show up blank, so only keep it if they loaded
+                text = if (decodedLayer != null) parseText(lObj.optJSONObject("text")) else null
             )
             val bmp = decodedLayer ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             loadedLayers.add(DrawingLayer(state, bmp, decodedMask))
@@ -297,7 +320,8 @@ class ProjectStorage(private val context: Context) {
             height = height,
             backgroundColor = bgColor,
             backgroundVisible = bgVisible,
-            initialLayers = loadedLayers.ifEmpty { null }
+            initialLayers = loadedLayers.ifEmpty { null },
+            initialGroups = parseGroups(json.optJSONArray("groups"))
         ).apply { damagedLayerNames = damaged }
     }
 
@@ -507,7 +531,13 @@ class ProjectStorage(private val context: Context) {
                 pressureCurve = j.optDouble("pressureCurve", 1.0).toFloat().coerceIn(0.5f, 1.8f),
                 gridSpacingPx = j.optInt("gridSpacingPx", 128).coerceIn(32, 512),
                 guideOpacity = j.optDouble("guideOpacity", 0.35).toFloat().coerceIn(0.1f, 0.9f),
-                colorDropThreshold = j.optDouble("colorDropThreshold", 0.16).toFloat().coerceIn(0.02f, 0.7f)
+                colorDropThreshold = j.optDouble("colorDropThreshold", 0.16).toFloat().coerceIn(0.02f, 0.7f),
+                simpleMode = j.optBoolean("simpleMode", false),
+                recordTimelapse = j.optBoolean("recordTimelapse", true),
+                horizonY = j.optDouble("horizonY", 0.42).toFloat().coerceIn(0f, 1f),
+                vanishX = j.optDouble("vanishX", 0.5).toFloat().coerceIn(0f, 1f),
+                vanishLeftX = j.optDouble("vanishLeftX", -0.25).toFloat().coerceIn(-1f, 0.5f),
+                vanishRightX = j.optDouble("vanishRightX", 1.25).toFloat().coerceIn(0.5f, 2f)
             )
         } catch (_: Exception) {
             StudioPreferences()
@@ -525,6 +555,12 @@ class ProjectStorage(private val context: Context) {
                 put("gridSpacingPx", prefs.gridSpacingPx)
                 put("guideOpacity", prefs.guideOpacity.toDouble())
                 put("colorDropThreshold", prefs.colorDropThreshold.toDouble())
+                put("simpleMode", prefs.simpleMode)
+                put("recordTimelapse", prefs.recordTimelapse)
+                put("horizonY", prefs.horizonY.toDouble())
+                put("vanishX", prefs.vanishX.toDouble())
+                put("vanishLeftX", prefs.vanishLeftX.toDouble())
+                put("vanishRightX", prefs.vanishRightX.toDouble())
             }
             writeAtomically(prefsFile) { it.write(j.toString(2).toByteArray()) }
         } catch (_: Exception) {
@@ -750,6 +786,139 @@ class ProjectStorage(private val context: Context) {
             !decoded.isMutable -> decoded.copy(Bitmap.Config.ARGB_8888, true).also { decoded.recycle() }
             else -> decoded
         }
+    }
+
+    // --- Backup, Share, Reference Photo & Time-lapse ---
+
+    /** Saves every drawing, brush and palette to one file the user picked. Returns the number of drawings. */
+    suspend fun backUpEverything(target: Uri): Int = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            try {
+                val out = context.contentResolver.openOutputStream(target, "wt") ?: throw IOException("Can't write to that place")
+                out.use { BackupArchive(context.filesDir).write(it) }
+            } catch (e: Exception) {
+                // Don't leave half a backup behind that looks like a good one
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, target) }
+                throw e
+            }
+        }
+    }
+
+    suspend fun restoreBackup(source: Uri): RestoreResult = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            val input = context.contentResolver.openInputStream(source) ?: throw IOException("Can't open that file")
+            input.use { BackupArchive(context.filesDir).restore(it) }
+        }
+    }
+
+    /** Writes a copy other apps may read, just for the app the user picks in the share sheet. */
+    suspend fun prepareShare(doc: CanvasDocument, asPsd: Boolean): Uri = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "shared").apply { deleteRecursively(); mkdirs() }
+        val title = doc.title.replace(Regex("[^A-Za-z0-9_\\- ]"), "").trim().take(60).ifEmpty { "FZ Draw" }
+        val file = File(dir, if (asPsd) "$title.psd" else "$title.png")
+        FileOutputStream(file).use { out ->
+            if (asPsd) {
+                PsdCodec.writePsd(doc, out)
+            } else {
+                val flat = doc.exportFlattenedBitmap(includeBackground = doc.backgroundVisible)
+                try { compressOrThrow(flat, Bitmap.CompressFormat.PNG, 100, out) } finally { flat.recycle() }
+            }
+        }
+        FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+    }
+
+    /**
+     * Runs [block] in a project's folder on a background thread, or returns null if it was deleted.
+     * The lock is taken and released there too, so a busy screen can't hold up other saves.
+     */
+    private suspend fun <T> inProject(projectId: String, block: (File) -> T): T? = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            File(projectsRoot, projectId).takeIf { it.isDirectory }?.let(block)
+        }
+    }
+
+    suspend fun saveReference(projectId: String, photo: Bitmap?) {
+        inProject(projectId) { dir ->
+            val file = File(dir, "reference.png")
+            if (photo == null) file.delete()
+            else writeAtomically(file) { compressOrThrow(photo, Bitmap.CompressFormat.PNG, 100, it) }
+        }
+    }
+
+    suspend fun loadReference(projectId: String): Bitmap? =
+        inProject(projectId) { BitmapFactory.decodeFile(File(it, "reference.png").absolutePath) }
+
+    /** Takes ownership of [frame]. */
+    suspend fun addTimelapseFrame(projectId: String, frame: Bitmap) {
+        try {
+            inProject(projectId) { Timelapse.addFrame(it, frame) }
+        } finally {
+            frame.recycle()
+        }
+    }
+
+    suspend fun timelapseFrames(projectId: String): List<File> = inProject(projectId) { Timelapse.frames(it) } ?: emptyList()
+
+    suspend fun eraseTimelapse(projectId: String) {
+        inProject(projectId) { Timelapse.erase(it) }
+    }
+
+    /** Makes an MP4 in Movies/FZ Draw and returns its name. */
+    suspend fun exportTimelapse(projectId: String, title: String): String = withContext(Dispatchers.IO) {
+        // Copy the frames first, so drawing and saving can go on while the video is being made
+        val work = File(context.cacheDir, "timelapse_export").apply { deleteRecursively(); mkdirs() }
+        try {
+            inProject(projectId) { dir -> Timelapse.frames(dir).forEach { it.copyTo(File(work, it.name)) } }
+            val frames = work.listFiles()?.sortedBy { it.name } ?: emptyList()
+            val video = File(work, "video.mp4")
+            Timelapse.encodeVideo(frames, video)
+            val safe = title.replace(Regex("[^A-Za-z0-9_\\- ]"), "").trim().ifEmpty { "FZDraw" }
+            val name = "${safe}_timelapse_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4"
+            writeToMediaStore(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, name, "video/mp4", "${Environment.DIRECTORY_MOVIES}/FZ Draw"
+            ) { out -> video.inputStream().use { it.copyTo(out) } }
+            name
+        } finally {
+            work.deleteRecursively()
+        }
+    }
+
+    private fun parseGroups(arr: JSONArray?): List<LayerGroup> =
+        (0 until (arr?.length() ?: 0)).mapNotNull { arr?.optJSONObject(it) }.map { g ->
+            LayerGroup(
+                id = g.optString("id"),
+                name = g.optString("name", "Folder"),
+                visible = g.optBoolean("visible", true),
+                opacity = g.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
+                collapsed = g.optBoolean("collapsed", false)
+            )
+        }
+
+    private fun serializeText(t: TextLayerData): JSONObject = JSONObject().apply {
+        put("text", t.text)
+        put("color", t.color)
+        put("font", t.config.fontStyle.name)
+        put("size", t.config.sizePx.toDouble())
+        put("bold", t.config.bold)
+        put("italic", t.config.italic)
+        put("matrix", JSONArray(t.matrix.map { it.toDouble() }))
+    }
+
+    private fun parseText(o: JSONObject?): TextLayerData? {
+        val m = o?.optJSONArray("matrix") ?: return null
+        val matrix = (0 until m.length()).map { m.optDouble(it, Double.NaN).toFloat() }
+        if (matrix.size != 9 || matrix.any { !it.isFinite() } || o.optString("text").isEmpty()) return null
+        return TextLayerData(
+            text = o.optString("text"),
+            color = o.optInt("color", Color.BLACK),
+            config = TextToolConfig(
+                fontStyle = TextFontStyle.entries.firstOrNull { it.name == o.optString("font") } ?: TextFontStyle.SANS,
+                sizePx = o.optDouble("size", 96.0).toFloat(),
+                bold = o.optBoolean("bold", false),
+                italic = o.optBoolean("italic", false)
+            ),
+            matrix = matrix
+        )
     }
 
     private fun serializeStyle(s: LayerStyle): JSONObject = JSONObject().apply {

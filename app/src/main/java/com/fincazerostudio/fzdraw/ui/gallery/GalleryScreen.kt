@@ -28,6 +28,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.FilterChip
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -52,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,11 +76,41 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class GallerySort(val label: String) {
+    NEWEST("Newest"),
+    OLDEST("Oldest"),
+    NAME("Name A–Z"),
+    BIGGEST("Biggest canvas");
+
+    fun apply(projects: List<ProjectSummary>, search: String): List<ProjectSummary> {
+        val found = projects.filter { it.title.contains(search.trim(), ignoreCase = true) }
+        return when (this) {
+            NEWEST -> found.sortedByDescending { it.updatedAt }
+            OLDEST -> found.sortedBy { it.updatedAt }
+            NAME -> found.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
+            BIGGEST -> found.sortedByDescending { it.width.toLong() * it.height }
+        }
+    }
+}
+
 @Composable
 fun GalleryScreen(viewModel: StudioViewModel) {
     var showNewCanvasDialog by remember { mutableStateOf(false) }
     var renamingProject by remember { mutableStateOf<ProjectSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
+    var sort by rememberSaveable { mutableStateOf(GallerySort.NEWEST) }
+    var menuOpen by remember { mutableStateOf(false) }
+    val backupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) viewModel.backUpEverything(uri)
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.restoreBackup(uri)
+    }
+    val startBackup = {
+        backupLauncher.launch("FZ Draw backup ${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.zip")
+    }
+    val shown = remember(viewModel.projects, search, sort) { sort.apply(viewModel.projects, search) }
     var deletingProject by remember { mutableStateOf<ProjectSummary?>(null) }
 
     val openPhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -140,7 +175,32 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    OutlinedButton(
+                        onClick = { menuOpen = true },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
+                    ) {
+                        Icon(Icons.Rounded.Archive, contentDescription = null, tint = FzColors.Success, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Backup", color = FzColors.TextPrimary, fontSize = 13.sp)
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                        modifier = Modifier.background(FzColors.PanelSurfaceElevated)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Back up everything...", color = FzColors.TextPrimary) },
+                            onClick = { menuOpen = false; startBackup() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Restore from a backup...", color = FzColors.TextPrimary) },
+                            onClick = { menuOpen = false; restoreLauncher.launch(arrayOf("application/zip", "application/octet-stream")) }
+                        )
+                    }
+                }
                 OutlinedButton(
                     onClick = { openPhotoLauncher.launch(arrayOf("image/*")) },
                     shape = RoundedCornerShape(12.dp),
@@ -260,6 +320,26 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                 }
             }
         } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    singleLine = true,
+                    placeholder = { Text("Search by name", color = FzColors.TextMuted, fontSize = 13.sp) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null, tint = FzColors.TextSecondary, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.width(280.dp)
+                )
+                GallerySort.entries.forEach { option ->
+                    FilterChip(selected = sort == option, onClick = { sort = option }, label = { Text(option.label, fontSize = 12.sp) })
+                }
+            }
+            if (shown.isEmpty()) {
+                Text("No drawings match \"${search.trim()}\"", color = FzColors.TextSecondary, fontSize = 14.sp)
+            }
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 240.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -267,7 +347,7 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                 contentPadding = PaddingValues(bottom = 24.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(viewModel.projects, key = { it.id }) { project ->
+                items(shown, key = { it.id }) { project ->
                     ProjectCard(
                         project = project,
                         onOpen = { viewModel.openProject(project.id) },
@@ -275,6 +355,7 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                             renamingProject = project
                             renameText = project.title
                         },
+                        onShare = { viewModel.shareProject(project.id) },
                         onDuplicate = { viewModel.duplicateProject(project.id) },
                         onDelete = { deletingProject = project }
                     )
@@ -345,6 +426,7 @@ private fun ProjectCard(
     project: ProjectSummary,
     onOpen: () -> Unit,
     onRename: () -> Unit,
+    onShare: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -419,6 +501,11 @@ private fun ProjectCard(
                         text = { Text("Rename", color = FzColors.TextPrimary) },
                         leadingIcon = { Icon(Icons.Rounded.Edit, null, tint = FzColors.TextSecondary) },
                         onClick = { menuExpanded = false; onRename() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share picture...", color = FzColors.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Rounded.Share, null, tint = FzColors.TextSecondary) },
+                        onClick = { menuExpanded = false; onShare() }
                     )
                     DropdownMenuItem(
                         text = { Text("Duplicate", color = FzColors.TextPrimary) },

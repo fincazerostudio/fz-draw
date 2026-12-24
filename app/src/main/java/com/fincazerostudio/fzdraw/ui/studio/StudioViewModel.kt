@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.getValue
@@ -31,7 +32,12 @@ import com.fincazerostudio.fzdraw.model.DrawingTool
 import com.fincazerostudio.fzdraw.model.GradientToolConfig
 import com.fincazerostudio.fzdraw.model.ImageAdjustments
 import com.fincazerostudio.fzdraw.model.LayerBlendMode
+import com.fincazerostudio.fzdraw.engine.Timelapse
+import com.fincazerostudio.fzdraw.model.LayerGroup
+import com.fincazerostudio.fzdraw.model.LiquifyMode
+import com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots
 import com.fincazerostudio.fzdraw.model.LayerState
+import java.io.File
 import com.fincazerostudio.fzdraw.model.LayerStyle
 import com.fincazerostudio.fzdraw.model.ProjectSummary
 import com.fincazerostudio.fzdraw.model.SelectionCombineMode
@@ -63,6 +69,10 @@ enum class ActivePopover {
     ACTIONS,
     GUIDES
 }
+
+private const val FRAME_GAP_MS = 2000L
+
+data class ShareRequest(val uri: Uri, val mime: String)
 
 enum class AppScreen {
     GALLERY,
@@ -141,6 +151,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         ActiveBrushConfig(preset = BuiltInBrushes.all[1], size = 48f, opacity = 0.72f)
     )
         private set
+
+    var liquifyConfig by mutableStateOf(
+        ActiveBrushConfig(preset = BuiltInBrushes.all[1], size = 160f, opacity = 0.8f)
+    )
+        private set
+    var liquifyMode by mutableStateOf(LiquifyMode.PUSH)
+        private set
+    var layerGroups by mutableStateOf<List<LayerGroup>>(emptyList())
+        private set
+
+    /** Set when a file is ready for Android's share sheet. */
+    var shareRequest by mutableStateOf<ShareRequest?>(null)
+        private set
+    var referencePhoto by mutableStateOf<Bitmap?>(null)
+        private set
+    /** The recorded frames while the time-lapse player is open. */
+    var timelapseFrames by mutableStateOf<List<File>?>(null)
+        private set
+    private var lastFrameAt = -FRAME_GAP_MS
+    private var frameWaiting = false
 
     // Photoshop Foreground & Background Colors
     var activeColor by mutableIntStateOf(0xFF14151A.toInt())
@@ -231,6 +261,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         get() = when (activeTool) {
             DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER -> eraserConfig
             DrawingTool.SMUDGE -> smudgeConfig
+            DrawingTool.LIQUIFY -> liquifyConfig
             else -> brushConfig
         }
 
@@ -280,9 +311,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun closeCurrentDocument(): Boolean {
         val doc = document ?: return true
         clearPendingAdjustmentsPreview()
+        if (frameWaiting) recordFrame(evenIfRecent = true) // so the time-lapse ends on the finished picture
         if (!saveCurrentDocumentNow()) return false
         autosaveJob?.cancel()
         document = null
+        referencePhoto = null
         doc.recycle()
         return true
     }
@@ -378,6 +411,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return@launchBusy
         }
         showDocument(loaded)
+        referencePhoto = storage.loadReference(projectId)
         activePopover = ActivePopover.NONE
         isFullscreen = false
         currentScreen = AppScreen.STUDIO
@@ -540,6 +574,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val p = smudgeConfig.preset
                 smudgeConfig = smudgeConfig.copy(size = size.coerceIn(p.minSize, p.maxSize))
             }
+            DrawingTool.LIQUIFY -> liquifyConfig = liquifyConfig.copy(size = size.coerceIn(20f, 400f))
             else -> {
                 val p = brushConfig.preset
                 brushConfig = brushConfig.copy(size = size.coerceIn(p.minSize, p.maxSize))
@@ -552,6 +587,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         when (activeTool) {
             DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER -> eraserConfig = eraserConfig.copy(opacity = clamped)
             DrawingTool.SMUDGE -> smudgeConfig = smudgeConfig.copy(opacity = clamped)
+            DrawingTool.LIQUIFY -> liquifyConfig = liquifyConfig.copy(opacity = clamped)
             else -> brushConfig = brushConfig.copy(opacity = clamped)
         }
     }
@@ -1059,8 +1095,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun moveLayerUp(index: Int) {
         val doc = document ?: return
-        if (index < doc.layers.lastIndex) {
-            doc.moveLayer(index, index + 1)
+        if (doc.moveLayerStep(index, up = true)) {
             syncDocumentState()
             scheduleAutosave()
         }
@@ -1068,8 +1103,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun moveLayerDown(index: Int) {
         val doc = document ?: return
-        if (index > 0) {
-            doc.moveLayer(index, index - 1)
+        if (doc.moveLayerStep(index, up = false)) {
             syncDocumentState()
             scheduleAutosave()
         }
@@ -1082,7 +1116,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             scheduleAutosave()
             showHud("Merged Down")
         } else if (index > 0) {
-            showHud("Can't merge into or from a hidden or locked layer")
+            showHud("Can't merge with a hidden or locked layer, or one in another folder")
         }
     }
 
@@ -1301,6 +1335,159 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         return true
     }
 
+    // --- Folders, Text Editing & Simple Mode ---
+
+    fun createFolder() {
+        if (document?.createGroup() == true) {
+            syncDocumentState()
+            scheduleAutosave()
+            showHud("New folder. Use the arrows to move layers in and out", 3500L)
+        } else {
+            showHud("This layer is already in a folder")
+        }
+    }
+
+    fun ungroupFolder(groupId: String) {
+        if (document?.ungroup(groupId) != true) return
+        syncDocumentState()
+        scheduleAutosave()
+    }
+
+    fun updateFolder(groupId: String, transform: (LayerGroup) -> LayerGroup) {
+        document?.updateGroup(groupId, transform)
+        syncDocumentState()
+        scheduleAutosave()
+    }
+
+    fun editText(layerId: String, text: String, color: Int) {
+        if (document?.editTextLayer(layerId, text, color, textConfig) == true) {
+            syncDocumentState()
+            scheduleAutosave()
+            showHud("Text updated")
+        } else {
+            showHud("Couldn't change the text (is it empty, or the layer locked?)")
+        }
+    }
+
+    fun setSimpleMode(on: Boolean) {
+        updatePreferences { it.copy(simpleMode = on) }
+        if (on && PhotoshopToolbarSlots.simple.none { activeTool in it.tools }) selectTool(DrawingTool.BRUSH)
+        showHud(if (on) "Simple mode: just the essentials" else "All tools shown")
+    }
+
+    fun updateLiquifyMode(mode: LiquifyMode) {
+        liquifyMode = mode
+        brushEngine.liquifyMode = mode
+    }
+
+    // --- Backup & Share ---
+
+    fun backUpEverything(target: Uri) = launchBusy("Backup failed") {
+        if (!saveCurrentDocumentNow()) return@launchBusy
+        val count = storage.backUpEverything(target)
+        showHud("Backed up $count drawings. Keep a copy off this tablet too!", 5000L)
+    }
+
+    fun restoreBackup(source: Uri) = launchBusy("Couldn't restore. Is this an FZ Draw backup?") {
+        val result = storage.restoreBackup(source)
+        customBrushes = storage.loadCustomBrushes()
+        palettes = storage.loadPalettes()
+        refreshProjects()
+        val notes = listOfNotNull(
+            "${result.added} drawings restored",
+            if (result.alreadyHere > 0) "${result.alreadyHere} already here" else null,
+            if (result.damaged > 0) "${result.damaged} damaged and skipped" else null
+        )
+        showHud(notes.joinToString(", "), 6000L)
+    }
+
+    fun shareCurrent(asPsd: Boolean) = launchBusy("Could not share") {
+        document?.let { share(it, asPsd) }
+    }
+
+    fun shareProject(projectId: String) = launchBusy("Could not share") {
+        val open = document
+        if (open?.id == projectId) {
+            share(open, asPsd = false)
+        } else {
+            val doc = storage.loadDocument(projectId) ?: return@launchBusy showHud("Could not open artwork")
+            try { share(doc, asPsd = false) } finally { doc.recycle() }
+        }
+    }
+
+    private suspend fun share(doc: CanvasDocument, asPsd: Boolean) {
+        val uri = storage.prepareShare(doc, asPsd)
+        shareRequest = ShareRequest(uri, if (asPsd) "image/vnd.adobe.photoshop" else "image/png")
+    }
+
+    fun shareHandled() {
+        shareRequest = null
+    }
+
+    // --- Reference Photo & Time-lapse ---
+
+    fun setReferencePhoto(uri: Uri) {
+        val doc = document ?: return
+        launchBusy("Could not open photo") {
+            val photo = storage.decodeBitmapFromUri(uri, maxDim = 1600)
+            if (photo == null) {
+                showHud("Could not read image")
+                return@launchBusy
+            }
+            referencePhoto = photo
+            storage.saveReference(doc.id, photo)
+        }
+    }
+
+    fun clearReferencePhoto() {
+        val doc = document ?: return
+        referencePhoto = null
+        saveScope.launch { runCatching { storage.saveReference(doc.id, null) } }
+    }
+
+    /** Records at most one frame every 2 seconds, so drawing stays smooth. */
+    private fun recordFrame(evenIfRecent: Boolean = false) {
+        val doc = document ?: return
+        if (!preferences.recordTimelapse || doc.isRecycled) return
+        val now = SystemClock.elapsedRealtime()
+        if (!evenIfRecent && now - lastFrameAt < FRAME_GAP_MS) {
+            frameWaiting = true
+            return
+        }
+        lastFrameAt = now
+        frameWaiting = false
+        val frame = runCatching { Timelapse.snapshot(doc) }.getOrNull() ?: return
+        saveScope.launch {
+            runCatching { storage.addTimelapseFrame(doc.id, frame) }.onFailure { Log.w("FZDraw", "Time-lapse frame skipped", it) }
+        }
+    }
+
+    fun openTimelapse() = launchBusy("Could not open the time-lapse") {
+        val doc = document ?: return@launchBusy
+        timelapseFrames = storage.timelapseFrames(doc.id)
+    }
+
+    fun closeTimelapse() {
+        timelapseFrames = null
+    }
+
+    fun eraseTimelapse() = launchBusy("Could not erase the recording") {
+        val doc = document ?: return@launchBusy
+        storage.eraseTimelapse(doc.id)
+        timelapseFrames = null
+        showHud("Recording erased")
+    }
+
+    fun exportTimelapse() {
+        val doc = document ?: return
+        timelapseFrames = null
+        launchBusy("Could not make the video") {
+            showHud("Making your video...", 60_000L)
+            val name = storage.exportTimelapse(doc.id, doc.title)
+            showHud("Saved to Movies/FZ Draw/$name", 5000L)
+        }
+    }
+
     fun exportImage(format: ExportImageFormat) {
         val doc = document ?: return
         launchBusy("Export failed") {
@@ -1334,6 +1521,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val doc = document ?: return
         documentTitle = doc.title
         layerStates = doc.layers.map { it.state }
+        layerGroups = doc.groups.toList()
         activeLayerIndex = doc.activeLayerIndex
         backgroundColor = doc.backgroundColor
         backgroundVisible = doc.backgroundVisible
@@ -1347,9 +1535,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun scheduleAutosave() {
+        recordFrame()
         autosaveJob?.cancel()
         autosaveJob = viewModelScope.launch {
             delay(1800L)
+            if (frameWaiting) recordFrame(evenIfRecent = true)
             saveInBackground()
         }
     }

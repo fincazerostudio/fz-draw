@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.Straighten
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material.icons.rounded.WaterDrop
+import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -117,6 +118,7 @@ fun iconForPhotoshopTool(tool: DrawingTool): ImageVector = when (tool) {
     DrawingTool.BLUR_BRUSH -> Icons.Rounded.BlurOn
     DrawingTool.SHARPEN_BRUSH -> Icons.Rounded.Details
     DrawingTool.SMUDGE -> Icons.Rounded.WaterDrop
+    DrawingTool.LIQUIFY -> Icons.Rounded.Waves
     DrawingTool.DODGE -> Icons.Rounded.WbSunny
     DrawingTool.BURN -> Icons.Rounded.Contrast
     DrawingTool.SPONGE -> Icons.Rounded.Deblur
@@ -190,7 +192,7 @@ fun PhotoshopLeftToolbar(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            val slots = PhotoshopToolbarSlots.all
+            val slots = if (viewModel.preferences.simpleMode) PhotoshopToolbarSlots.simple else PhotoshopToolbarSlots.all
             if (twoCol) {
                 slots.chunked(2).forEach { pair ->
                     Row(

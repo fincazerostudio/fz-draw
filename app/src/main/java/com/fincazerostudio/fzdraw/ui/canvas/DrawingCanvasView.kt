@@ -1182,7 +1182,7 @@ class DrawingCanvasView @JvmOverloads constructor(
         val layer = doc.activeLayer
         val isSelBrush = activeTool == DrawingTool.SELECTION_BRUSH
         if (!isSelBrush && quickMaskBitmap == null && layer.state.locked) { onHudMessage?.invoke("Layer is locked"); return }
-        if (!isSelBrush && quickMaskBitmap == null && !layer.state.visible) { onHudMessage?.invoke("Layer is hidden"); return }
+        if (!isSelBrush && quickMaskBitmap == null && !doc.isShown(layer)) { onHudMessage?.invoke("Layer is hidden"); return }
 
         val stylusEraserOverride = !isSelBrush && (toolType == MotionEvent.TOOL_TYPE_ERASER ||
             (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0)
@@ -1306,6 +1306,7 @@ class DrawingCanvasView @JvmOverloads constructor(
                 DrawingTool.MIXER_BRUSH -> "Mixer Brush"
                 DrawingTool.HISTORY_BRUSH -> "History Brush"
                 DrawingTool.SMUDGE -> "Smudge"
+                DrawingTool.LIQUIFY -> "Liquify"
                 DrawingTool.CLONE_STAMP -> "Clone Stamp"
                 DrawingTool.SPOT_HEAL -> "Spot Healing"
                 DrawingTool.DODGE -> "Dodge"
@@ -1652,8 +1653,38 @@ class DrawingCanvasView @JvmOverloads constructor(
                     canvas.drawLine(cx - cos(ang) * len, cy - sin(ang) * len, cx + cos(ang) * len, cy + sin(ang) * len, guideLinePaint)
                 }
             }
+            DrawingGuideMode.PERSPECTIVE_1 -> drawPerspective(canvas, w, h, invScale, alphaInt, listOf(preferences.vanishX))
+            DrawingGuideMode.PERSPECTIVE_2 ->
+                drawPerspective(canvas, w, h, invScale, alphaInt, listOf(preferences.vanishLeftX, preferences.vanishRightX))
             DrawingGuideMode.NONE -> Unit
         }
+    }
+
+    /** Lines that all meet at each vanishing point, plus the horizon. Edges in the drawing should follow them. */
+    private fun drawPerspective(canvas: Canvas, w: Float, h: Float, invScale: Float, alphaInt: Int, points: List<Float>) {
+        val sc = canvas.save()
+        canvas.clipRect(0f, 0f, w, h)
+        val vy = preferences.horizonY * h
+        gridLinePaint.color = 0xFF94A3B8.toInt()
+        gridLinePaint.alpha = alphaInt
+        gridLinePaint.strokeWidth = 1.2f * invScale
+        for (fraction in points) {
+            val vx = fraction * w
+            // Aim at evenly spaced spots around the edge of the canvas, then keep going past them
+            for (i in 0 until 40) {
+                val t = (i % 10) / 10f
+                val ex = when (i / 10) { 0 -> t * w; 1 -> w; 2 -> (1f - t) * w; else -> 0f }
+                val ey = when (i / 10) { 0 -> 0f; 1 -> t * h; 2 -> h; else -> (1f - t) * h }
+                val len = hypot(ex - vx, ey - vy)
+                if (len < 1f) continue
+                val reach = (w + h) * 4f / len
+                canvas.drawLine(vx, vy, vx + (ex - vx) * reach, vy + (ey - vy) * reach, gridLinePaint)
+            }
+        }
+        guideLinePaint.alpha = max(140, alphaInt)
+        guideLinePaint.strokeWidth = 2.2f * invScale
+        canvas.drawLine(0f, vy, w, vy, guideLinePaint)
+        canvas.restoreToCount(sc)
     }
 
     private fun drawEyedropperLoupe(canvas: Canvas) {

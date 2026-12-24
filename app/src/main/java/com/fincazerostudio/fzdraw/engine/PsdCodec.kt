@@ -82,9 +82,9 @@ object PsdCodec {
                 EncodedLayer(
                     name = layer.state.name.take(60),
                     blendKey = layer.state.blendMode.psdKey,
-                    opacity = (layer.state.opacity.coerceIn(0f, 1f) * 255f).toInt(),
+                    opacity = (layer.state.opacity.coerceIn(0f, 1f) * (doc.groupOf(layer)?.opacity ?: 1f) * 255f).toInt(),
                     clipping = layer.state.clippingMask,
-                    visible = layer.state.visible,
+                    visible = doc.isShown(layer),
                     channels = encodeRgbaChannelsRle(pixels, w, h)
                 )
             )

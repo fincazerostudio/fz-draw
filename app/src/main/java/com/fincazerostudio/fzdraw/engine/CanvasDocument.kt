@@ -19,6 +19,8 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import com.fincazerostudio.fzdraw.model.GradientKind
 import com.fincazerostudio.fzdraw.model.GradientToolConfig
+import com.fincazerostudio.fzdraw.model.LayerGroup
+import com.fincazerostudio.fzdraw.model.TextLayerData
 import com.fincazerostudio.fzdraw.model.LayerState
 import com.fincazerostudio.fzdraw.model.LayerStyle
 import com.fincazerostudio.fzdraw.model.ShapeKind
@@ -80,8 +82,11 @@ sealed class HistoryAction(val label: String) {
         val isMask: Boolean,
         val rect: Rect,
         val beforePatch: Bitmap,
-        val afterPatch: Bitmap
-    ) : HistoryAction(label)
+        val afterPatch: Bitmap,
+        val textAfter: TextLayerData? = null
+    ) : HistoryAction(label) {
+        var textBefore: TextLayerData? = null
+    }
 
     class LayerAdded(
         label: String,
@@ -100,10 +105,12 @@ sealed class HistoryAction(val label: String) {
         val prevActiveIndex: Int
     ) : HistoryAction(label)
 
-    class LayerReordered(
-        val fromIndex: Int,
-        val toIndex: Int
-    ) : HistoryAction("Reorder Layer")
+    /** Layer order and folders, before and after. */
+    class StructureChanged(
+        label: String,
+        val before: LayerStructure,
+        val after: LayerStructure
+    ) : HistoryAction(label)
 
     class LayerMergedDown(
         val topIndex: Int,
@@ -144,7 +151,7 @@ sealed class HistoryAction(val label: String) {
             is LayerRemoved -> bytesOf(snapshot, maskSnapshot)
             is LayerMergedDown -> bytesOf(topSnapshot, topMaskSnapshot, bottomBefore, bottomMaskBefore, bottomAfter)
             is MaskReplaced -> bytesOf(beforeMask, afterMask)
-            is LayerReordered, is CanvasFlipped, is BackgroundChanged -> 0L
+            is StructureChanged, is CanvasFlipped, is BackgroundChanged -> 0L
         }
 
     private fun bytesOf(vararg bitmaps: Bitmap?): Long =
@@ -175,10 +182,16 @@ sealed class HistoryAction(val label: String) {
                 beforeMask?.let { if (!it.isRecycled) it.recycle() }
                 afterMask?.let { if (!it.isRecycled) it.recycle() }
             }
-            is LayerReordered, is CanvasFlipped, is BackgroundChanged -> Unit
+            is StructureChanged, is CanvasFlipped, is BackgroundChanged -> Unit
         }
     }
 }
+
+data class LayerStructure(
+    val order: List<Pair<String, String?>>, // layer id to folder id
+    val groups: List<LayerGroup>,
+    val activeLayerId: String
+)
 
 /**
  * Full Photoshop/PhotoCraft-grade layered document engine:
@@ -195,8 +208,10 @@ class CanvasDocument(
     val height: Int,
     var backgroundColor: Int = Color.WHITE,
     var backgroundVisible: Boolean = true,
-    initialLayers: List<DrawingLayer>? = null
+    initialLayers: List<DrawingLayer>? = null,
+    initialGroups: List<LayerGroup> = emptyList()
 ) {
+    val groups: MutableList<LayerGroup> = initialGroups.toMutableList()
     val layers: MutableList<DrawingLayer> = mutableListOf()
     var activeLayerIndex: Int = 0
         private set
@@ -254,6 +269,7 @@ class CanvasDocument(
             layers.add(DrawingLayer(LayerState(name = "Layer 1"), baseBmp))
             activeLayerIndex = 0
         }
+        keepFoldersTogether()
         rebuildComposite()
         captureHistorySnapshot()
     }
@@ -345,7 +361,13 @@ class CanvasDocument(
      * Adds an undo step for a layer (or mask) that was just edited, storing only the area that changed.
      * Takes ownership of [before].
      */
-    private fun recordChange(label: String, layer: DrawingLayer, before: Bitmap, isMask: Boolean = false) {
+    private fun recordChange(
+        label: String,
+        layer: DrawingLayer,
+        before: Bitmap,
+        isMask: Boolean = false,
+        textAfter: TextLayerData? = null
+    ) {
         val after = if (isMask) layer.maskBitmap else layer.bitmap
         val rect = after?.let { findChangedRect(before, it) }
         if (after == null || rect == null) {
@@ -357,7 +379,7 @@ class CanvasDocument(
             Bitmap.createBitmap(before, rect.left, rect.top, rect.width(), rect.height()).also { before.recycle() }
         }
         val afterPatch = Bitmap.createBitmap(after, rect.left, rect.top, rect.width(), rect.height())
-        pushHistory(HistoryAction.PixelPatch(label, layer.state.id, isMask, rect, beforePatch, afterPatch))
+        pushHistory(HistoryAction.PixelPatch(label, layer.state.id, isMask, rect, beforePatch, afterPatch, textAfter))
     }
 
     private fun findChangedRect(a: Bitmap, b: Bitmap): Rect? {
@@ -486,7 +508,7 @@ class CanvasDocument(
         val insertIdx = (aboveIndex + 1).coerceIn(0, layers.size)
         val layerName = name ?: "Layer ${layers.size + 1}"
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val newLayer = DrawingLayer(LayerState(name = layerName), bmp)
+        val newLayer = DrawingLayer(LayerState(name = layerName, groupId = joinFolderAt(insertIdx - 1)), bmp)
         layers.add(insertIdx, newLayer)
         activeLayerIndex = insertIdx
         pushHistory(
@@ -508,7 +530,7 @@ class CanvasDocument(
         c.drawBitmap(photo, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
 
         val insertIdx = (activeLayerIndex + 1).coerceIn(0, layers.size)
-        val newLayer = DrawingLayer(LayerState(name = name), bmp)
+        val newLayer = DrawingLayer(LayerState(name = name, groupId = joinFolderAt(insertIdx - 1)), bmp)
         layers.add(insertIdx, newLayer)
         activeLayerIndex = insertIdx
         pushHistory(
@@ -531,7 +553,7 @@ class CanvasDocument(
             c.drawBitmap(src.bitmap, 0f, 0f, null)
         }
         val insertIdx = (activeLayerIndex + 1).coerceIn(0, layers.size)
-        val newState = LayerState(name = "${src.state.name} Copy")
+        val newState = LayerState(name = "${src.state.name} Copy", groupId = joinFolderAt(activeLayerIndex))
         val newLayer = DrawingLayer(newState, bmp)
         layers.add(insertIdx, newLayer)
         activeLayerIndex = insertIdx
@@ -549,6 +571,7 @@ class CanvasDocument(
         val newState = src.state.copy(
             id = UUID.randomUUID().toString(),
             name = "${src.state.name} Copy",
+            groupId = joinFolderAt(index),
             clippingMask = false,
             editingMask = false
         )
@@ -590,27 +613,129 @@ class CanvasDocument(
         return true
     }
 
-    fun moveLayer(fromIndex: Int, toIndex: Int): Boolean {
-        if (fromIndex !in layers.indices || toIndex !in layers.indices || fromIndex == toIndex) return false
-        val moved = layers.removeAt(fromIndex)
-        layers.add(toIndex, moved)
-        if (activeLayerIndex == fromIndex) {
-            activeLayerIndex = toIndex
-        } else if (fromIndex < activeLayerIndex && toIndex >= activeLayerIndex) {
-            activeLayerIndex -= 1
-        } else if (fromIndex > activeLayerIndex && toIndex <= activeLayerIndex) {
-            activeLayerIndex += 1
+    // --- Layer Order & Folders ---
+
+    /** The folder a layer added above [index] belongs in. Opens it, so the new layer can be seen in the list. */
+    private fun joinFolderAt(index: Int): String? {
+        val id = layers.getOrNull(index)?.state?.groupId ?: return null
+        val i = groups.indexOfFirst { it.id == id }
+        if (i >= 0) groups[i] = groups[i].copy(collapsed = false)
+        return id
+    }
+
+    fun groupOf(layer: DrawingLayer): LayerGroup? = groups.firstOrNull { it.id == layer.state.groupId }
+
+    /** False if the layer, or the folder it's in, is hidden. */
+    fun isShown(layer: DrawingLayer): Boolean = layer.state.visible && groupOf(layer)?.visible != false
+
+    /** Repairs bad data: unknown folders, or a folder whose layers aren't next to each other. */
+    private fun keepFoldersTogether() {
+        val finished = HashSet<String>()
+        var previous: String? = null
+        for (layer in layers) {
+            val id = layer.state.groupId
+            if (id != previous) previous?.let { finished.add(it) }
+            if (id != null && (id in finished || groups.none { it.id == id })) {
+                layer.state = layer.state.copy(groupId = null)
+            }
+            previous = layer.state.groupId
         }
-        pushHistory(HistoryAction.LayerReordered(fromIndex, toIndex))
+    }
+
+    private fun structure() = LayerStructure(
+        layers.map { it.state.id to it.state.groupId }, groups.toList(), activeLayer.state.id
+    )
+
+    private fun applyStructure(s: LayerStructure) {
+        val byId = layers.associateBy { it.state.id }
+        val ordered = s.order.mapNotNull { (id, group) ->
+            byId[id]?.also { it.state = it.state.copy(groupId = group) }
+        }
+        if (ordered.size != layers.size) return
+        layers.clear()
+        layers.addAll(ordered)
+        // Names, visibility and opacity aren't part of undo, so keep their current values
+        val restored = s.groups.map { g -> groups.firstOrNull { it.id == g.id } ?: g }
+        groups.clear()
+        groups.addAll(restored)
+        activeLayerIndex = layers.indexOfFirst { it.state.id == s.activeLayerId }.coerceAtLeast(0)
+        rebuildComposite()
+    }
+
+    private fun changeStructure(label: String, change: () -> Unit): Boolean {
+        val before = structure()
+        change()
+        activeLayerIndex = layers.indexOfFirst { it.state.id == before.activeLayerId }.coerceAtLeast(0)
+        val after = structure()
+        if (after == before) return false
+        pushHistory(HistoryAction.StructureChanged(label, before, after))
         rebuildComposite()
         return true
+    }
+
+    /**
+     * Moves a layer one step up or down. At the edge of a folder, one step goes in or out of it.
+     * Closed folders are stepped over in one go.
+     */
+    fun moveLayerStep(index: Int, up: Boolean): Boolean {
+        val layer = layers.getOrNull(index) ?: return false
+        val step = if (up) 1 else -1
+        val own = layer.state.groupId
+        val neighbor = layers.getOrNull(index + step)
+        val next = neighbor?.state?.groupId
+        return changeStructure("Move Layer") {
+            when {
+                own != null && next != own -> layer.state = layer.state.copy(groupId = null)
+                neighbor == null -> Unit
+                own == null && next != null -> {
+                    if (groupOf(neighbor)?.collapsed == true) {
+                        var target = index + step
+                        while (layers.getOrNull(target + step)?.state?.groupId == next) target += step
+                        layers.removeAt(index)
+                        layers.add(target, layer)
+                    } else {
+                        layer.state = layer.state.copy(groupId = next)
+                    }
+                }
+                else -> {
+                    layers.removeAt(index)
+                    layers.add(index + step, layer)
+                }
+            }
+        }
+    }
+
+    /** Puts a layer in a new folder. Folders can't go inside other folders. */
+    fun createGroup(index: Int = activeLayerIndex): Boolean {
+        val layer = layers.getOrNull(index) ?: return false
+        if (layer.state.groupId != null) return false
+        val used = groups.map { it.name }.toSet()
+        val group = LayerGroup(name = generateSequence(1) { it + 1 }.map { "Folder $it" }.first { it !in used })
+        return changeStructure("New Folder") {
+            groups.add(group)
+            layer.state = layer.state.copy(groupId = group.id)
+        }
+    }
+
+    /** Removes a folder but keeps its layers. */
+    fun ungroup(groupId: String): Boolean = changeStructure("Ungroup") {
+        layers.filter { it.state.groupId == groupId }.forEach { it.state = it.state.copy(groupId = null) }
+        groups.removeAll { it.id == groupId }
+    }
+
+    fun updateGroup(groupId: String, transform: (LayerGroup) -> LayerGroup) {
+        val i = groups.indexOfFirst { it.id == groupId }
+        if (i < 0) return
+        groups[i] = transform(groups[i])
+        rebuildComposite()
     }
 
     fun mergeLayerDown(index: Int = activeLayerIndex): Boolean {
         if (index <= 0 || index !in layers.indices) return false
         val top = layers[index]
         val bottom = layers[index - 1]
-        if (!bottom.state.visible || bottom.state.locked || top.state.locked) return false
+        if (!isShown(bottom) || bottom.state.locked || top.state.locked) return false
+        if (bottom.state.groupId != top.state.groupId) return false
         val bottomState = bottom.state
         val bottomBefore = bottom.copyBitmap()
         val bottomMaskBefore = bottom.copyMaskBitmap()
@@ -647,7 +772,7 @@ class CanvasDocument(
 
         bottom.replaceBitmap(merged)
         bottom.replaceMaskBitmap(null)
-        bottom.state = bottomState.copy(opacity = 1f, hasMask = false, editingMask = false, style = LayerStyle())
+        bottom.state = bottomState.copy(opacity = 1f, hasMask = false, editingMask = false, style = LayerStyle(), text = null)
         val bottomAfter = bottom.copyBitmap()
         layers.removeAt(index)
         top.recycle()
@@ -969,39 +1094,88 @@ class CanvasDocument(
     fun addTextLayer(text: String, x: Float, y: Float, color: Int, config: TextToolConfig): DrawingLayer? {
         val clean = text.trim()
         if (clean.isEmpty()) return null
-        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val c = Canvas(bmp)
-
-        val baseFamily = when (config.fontStyle) {
-            TextFontStyle.SANS -> Typeface.SANS_SERIF
-            TextFontStyle.SERIF -> Typeface.SERIF
-            TextFontStyle.MONO -> Typeface.MONOSPACE
-        }
-        val styleInt = when {
-            config.bold && config.italic -> Typeface.BOLD_ITALIC
-            config.bold -> Typeface.BOLD
-            config.italic -> Typeface.ITALIC
-            else -> Typeface.NORMAL
-        }
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color or 0xFF000000.toInt()
-            textSize = config.sizePx.coerceIn(16f, 480f)
-            typeface = Typeface.create(baseFamily, styleInt)
-        }
-        val lines = clean.split("\n")
-        val lineHeight = paint.fontSpacing
-        lines.forEachIndexed { idx, line ->
-            c.drawText(line, x, y + idx * lineHeight, paint)
-        }
-
+        val data = TextLayerData(
+            clean, color or 0xFF000000.toInt(), config, matrixValues(Matrix().apply { setTranslate(x, y) })
+        )
         val insertIdx = (activeLayerIndex + 1).coerceIn(0, layers.size)
-        val label = "T: ${clean.replace('\n', ' ').take(18)}"
-        val newLayer = DrawingLayer(LayerState(name = label), bmp)
+        val state = LayerState(name = data.layerName, groupId = joinFolderAt(insertIdx - 1), text = data)
+        val newLayer = DrawingLayer(state, renderText(data))
         layers.add(insertIdx, newLayer)
         activeLayerIndex = insertIdx
         pushHistory(HistoryAction.LayerAdded("Type Layer", insertIdx, newLayer.state, newLayer.copyBitmap(), null))
         rebuildComposite()
         return newLayer
+    }
+
+    /** Changes the words, color or style of a text layer that hasn't been painted on. */
+    fun editTextLayer(layerId: String, text: String, color: Int, config: TextToolConfig): Boolean {
+        val layer = findLayerById(layerId) ?: return false
+        val old = layer.state.text ?: return false
+        val clean = text.trim()
+        if (clean.isEmpty() || layer.state.locked) return false
+        val data = old.copy(text = clean, color = color or 0xFF000000.toInt(), config = config)
+        val before = layer.copyBitmap()
+        layer.replaceBitmap(renderText(data))
+        recordChange("Edit Text", layer, before, textAfter = data)
+        rebuildComposite()
+        return true
+    }
+
+    /** The topmost visible text layer under a point, or -1. */
+    fun findTextLayerAt(x: Float, y: Float): Int = layers.indices.reversed().firstOrNull { i ->
+        val data = layers[i].state.text
+        if (data == null || !isShown(layers[i])) return@firstOrNull false
+        val inverse = Matrix()
+        if (!matrixOf(data).invert(inverse)) return@firstOrNull false
+        val p = floatArrayOf(x, y)
+        inverse.mapPoints(p)
+        val paint = textPaint(data)
+        val lines = data.text.split("\n")
+        val pad = paint.textSize * 0.2f
+        p[0] >= -pad && p[0] <= lines.maxOf { paint.measureText(it) } + pad &&
+            p[1] >= paint.ascent() - pad && p[1] <= paint.descent() + (lines.size - 1) * paint.fontSpacing + pad
+    } ?: -1
+
+    private fun textPaint(data: TextLayerData): Paint {
+        val family = when (data.config.fontStyle) {
+            TextFontStyle.SANS -> Typeface.SANS_SERIF
+            TextFontStyle.SERIF -> Typeface.SERIF
+            TextFontStyle.MONO -> Typeface.MONOSPACE
+        }
+        val style = when {
+            data.config.bold && data.config.italic -> Typeface.BOLD_ITALIC
+            data.config.bold -> Typeface.BOLD
+            data.config.italic -> Typeface.ITALIC
+            else -> Typeface.NORMAL
+        }
+        return Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = data.color
+            textSize = data.config.sizePx.coerceIn(16f, 480f)
+            typeface = Typeface.create(family, style)
+        }
+    }
+
+    private fun renderText(data: TextLayerData): Bitmap {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val paint = textPaint(data)
+        c.concat(matrixOf(data))
+        data.text.split("\n").forEachIndexed { i, line -> c.drawText(line, 0f, i * paint.fontSpacing, paint) }
+        return bmp
+    }
+
+    private fun matrixOf(data: TextLayerData) = Matrix().apply { setValues(data.matrix.toFloatArray()) }
+
+    private fun matrixValues(m: Matrix): List<Float> = FloatArray(9).also { m.getValues(it) }.toList()
+
+    /** The same text after the layer was moved, turned or resized by [m]. */
+    private fun TextLayerData.movedBy(m: Matrix): TextLayerData =
+        copy(matrix = matrixValues(matrixOf(this).apply { postConcat(m) }))
+
+    private fun setLayerText(layer: DrawingLayer, data: TextLayerData?) {
+        val old = layer.state.text
+        val rename = data != null && old != null && layer.state.name == old.layerName
+        layer.state = layer.state.copy(text = data, name = if (rename) data!!.layerName else layer.state.name)
     }
 
     fun applyLayerTransform(matrix: Matrix, selectionPath: Path?, layerId: String = activeLayer.state.id) {
@@ -1035,7 +1209,9 @@ class CanvasDocument(
             layer.replaceBitmap(transformed)
         }
 
-        recordChange("Transform", layer, before)
+        // Moved text can still be edited, but moving only part of it turns it into pixels
+        val movedText = if (selectionPath == null || selectionPath.isEmpty) layer.state.text?.movedBy(matrix) else null
+        recordChange("Transform", layer, before, textAfter = movedText)
         rebuildComposite()
     }
 
@@ -1052,7 +1228,8 @@ class CanvasDocument(
                 Bitmap.createBitmap(m, r.left, r.top, r.width(), r.height())
                     .copy(Bitmap.Config.ARGB_8888, true)
             }
-            DrawingLayer(l.state.copy(), newBmp, newMask)
+            val offset = Matrix().apply { setTranslate(-r.left.toFloat(), -r.top.toFloat()) }
+            DrawingLayer(l.state.copy(text = l.state.text?.movedBy(offset)), newBmp, newMask)
         }
         return CanvasDocument(
             id = id,
@@ -1061,7 +1238,8 @@ class CanvasDocument(
             height = r.height(),
             backgroundColor = backgroundColor,
             backgroundVisible = backgroundVisible,
-            initialLayers = croppedLayers
+            initialLayers = croppedLayers,
+            initialGroups = groups
         )
     }
 
@@ -1089,7 +1267,7 @@ class CanvasDocument(
                 Canvas(nmb).drawBitmap(mb, m, paint)
                 nmb
             }
-            DrawingLayer(l.state.copy(), nb, nm)
+            DrawingLayer(l.state.copy(text = l.state.text?.movedBy(m)), nb, nm)
         }
         return CanvasDocument(
             id = id,
@@ -1098,7 +1276,8 @@ class CanvasDocument(
             height = newH,
             backgroundColor = backgroundColor,
             backgroundVisible = backgroundVisible,
-            initialLayers = rotatedLayers
+            initialLayers = rotatedLayers,
+            initialGroups = groups
         )
     }
 
@@ -1127,6 +1306,7 @@ class CanvasDocument(
             val flipped = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             Canvas(flipped).drawBitmap(layer.bitmap, matrix, null)
             layer.replaceBitmap(flipped)
+            layer.state = layer.state.copy(text = layer.state.text?.movedBy(matrix))
             layer.maskBitmap?.let { mb ->
                 val fMask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 Canvas(fMask).drawBitmap(mb, matrix, null)
@@ -1145,6 +1325,7 @@ class CanvasDocument(
                 if (layer != null) {
                     val target = if (action.isMask) layer.maskCanvas else layer.canvas
                     target?.drawBitmap(action.beforePatch, null, action.rect, replacePaint)
+                    if (!action.isMask) setLayerText(layer, action.textBefore)
                     rebuildComposite(action.rect)
                 }
             }
@@ -1168,14 +1349,7 @@ class CanvasDocument(
                 activeLayerIndex = action.prevActiveIndex.coerceIn(0, layers.lastIndex)
                 rebuildComposite()
             }
-            is HistoryAction.LayerReordered -> {
-                if (action.toIndex in layers.indices && action.fromIndex in layers.indices) {
-                    val moved = layers.removeAt(action.toIndex)
-                    layers.add(action.fromIndex, moved)
-                    activeLayerIndex = action.fromIndex.coerceIn(0, layers.lastIndex)
-                    rebuildComposite()
-                }
-            }
+            is HistoryAction.StructureChanged -> applyStructure(action.before)
             is HistoryAction.LayerMergedDown -> {
                 val bottomIdx = (action.topIndex - 1).coerceIn(0, layers.lastIndex)
                 layers[bottomIdx].replaceBitmap(action.bottomBefore.copy(Bitmap.Config.ARGB_8888, true))
@@ -1220,6 +1394,7 @@ class CanvasDocument(
                 if (layer != null) {
                     val target = if (action.isMask) layer.maskCanvas else layer.canvas
                     target?.drawBitmap(action.afterPatch, null, action.rect, replacePaint)
+                    if (!action.isMask) setLayerText(layer, action.textAfter)
                     rebuildComposite(action.rect)
                 }
             }
@@ -1243,14 +1418,7 @@ class CanvasDocument(
                     rebuildComposite()
                 }
             }
-            is HistoryAction.LayerReordered -> {
-                if (action.fromIndex in layers.indices && action.toIndex in layers.indices) {
-                    val moved = layers.removeAt(action.fromIndex)
-                    layers.add(action.toIndex, moved)
-                    activeLayerIndex = action.toIndex.coerceIn(0, layers.lastIndex)
-                    rebuildComposite()
-                }
-            }
+            is HistoryAction.StructureChanged -> applyStructure(action.after)
             is HistoryAction.LayerMergedDown -> {
                 val bottomIdx = (action.topIndex - 1).coerceIn(0, layers.lastIndex)
                 layers[bottomIdx].replaceBitmap(action.bottomAfter.copy(Bitmap.Config.ARGB_8888, true))
@@ -1338,11 +1506,31 @@ class CanvasDocument(
         val right = (clip?.right ?: width).toFloat()
         val bottom = (clip?.bottom ?: height).toFloat()
 
-        var i = 0
-        while (i < layers.size) {
+        var start = 0
+        while (start < layers.size) {
+            val groupId = layers[start].state.groupId
+            var end = start
+            while (end + 1 < layers.size && layers[end + 1].state.groupId == groupId) end++
+            val group = groupOf(layers[start])
+            if (group == null || (group.visible && group.opacity >= 1f)) {
+                renderLayerRange(target, start, end, left, top, right, bottom)
+            } else if (group.visible && group.opacity > 0f) {
+                val sc = target.saveLayerAlpha(left, top, right, bottom, (group.opacity * 255f).toInt())
+                renderLayerRange(target, start, end, left, top, right, bottom)
+                target.restoreToCount(sc)
+            }
+            start = end + 1
+        }
+    }
+
+    private fun renderLayerRange(
+        target: Canvas, first: Int, last: Int, left: Float, top: Float, right: Float, bottom: Float
+    ) {
+        var i = first
+        while (i <= last) {
             val base = layers[i]
             var clipEnd = i
-            while (clipEnd + 1 < layers.size && layers[clipEnd + 1].state.clippingMask) {
+            while (clipEnd + 1 <= last && layers[clipEnd + 1].state.clippingMask) {
                 clipEnd++
             }
 
@@ -1546,6 +1734,12 @@ class CanvasDocument(
     }
 
     private fun pushHistory(action: HistoryAction) {
+        if (action is HistoryAction.PixelPatch && !action.isMask) {
+            findLayerById(action.layerId)?.let {
+                action.textBefore = it.state.text
+                setLayerText(it, action.textAfter)
+            }
+        }
         clearRedo()
         dropNextDocument()
         undoStack.addLast(action)

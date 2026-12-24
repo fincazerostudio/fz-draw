@@ -34,6 +34,8 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Layers
@@ -75,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.fincazerostudio.fzdraw.model.LayerBlendMode
+import com.fincazerostudio.fzdraw.model.LayerGroup
 import com.fincazerostudio.fzdraw.ui.theme.FzColors
 import kotlin.math.roundToInt
 
@@ -410,14 +413,45 @@ private fun DockedLayersTab(viewModel: StudioViewModel) {
         Spacer(modifier = Modifier.height(6.dp))
 
         // Layer stack list (top to bottom)
-        val reversedIndices = (layers.lastIndex downTo 0).toList()
+        val groups = viewModel.layerGroups
+        val rows = remember(layers, groups) {
+            buildList {
+                var previous: String? = null
+                for (idx in layers.lastIndex downTo 0) {
+                    val group = groups.firstOrNull { it.id == layers[idx].groupId }
+                    if (group != null && group.id != previous) add(LayerRow(null, group))
+                    previous = group?.id
+                    if (group?.collapsed != true) add(LayerRow(idx, group))
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("${layers.size} layers", color = FzColors.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Text(
+                "+ Folder",
+                color = FzColors.AccentSky,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { viewModel.createFolder() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            itemsIndexed(reversedIndices, key = { _, idx -> layers[idx].id }) { _, layerIdx ->
+            itemsIndexed(rows, key = { _, row -> row.index?.let { layers[it].id } ?: "folder_${row.group?.id}" }) { _, row ->
+                val layerIdx = row.index
+                if (layerIdx == null) {
+                    row.group?.let { FolderRow(it, viewModel) }
+                    return@itemsIndexed
+                }
                 val state = layers[layerIdx]
                 val isSelected = layerIdx == activeIdx
                 val layerObj = doc.layers.getOrNull(layerIdx)
@@ -440,6 +474,7 @@ private fun DockedLayersTab(viewModel: StudioViewModel) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(start = if (row.group != null) 14.dp else 0.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(
                             if (isSelected) FzColors.AccentSky.copy(alpha = 0.16f)
@@ -530,6 +565,9 @@ private fun DockedLayersTab(viewModel: StudioViewModel) {
                                 fontSize = 10.sp,
                                 maxLines = 1
                             )
+                            if (state.text != null) {
+                                Text("Text", color = FzColors.AccentSky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
                             if (state.style.hasAnyEffect) {
                                 Text("fx", color = FzColors.AccentAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
@@ -622,8 +660,8 @@ private fun DockedLayersTab(viewModel: StudioViewModel) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             BottomLayerIcon(Icons.Rounded.Add, "New Layer", true, FzColors.AccentSky) { viewModel.addLayer() }
-            BottomLayerIcon(Icons.Rounded.ArrowUpward, "Move Up", activeIdx < layers.lastIndex) { viewModel.moveLayerUp(activeIdx) }
-            BottomLayerIcon(Icons.Rounded.ArrowDownward, "Move Down", activeIdx > 0) { viewModel.moveLayerDown(activeIdx) }
+            BottomLayerIcon(Icons.Rounded.ArrowUpward, "Move Up", activeIdx < layers.lastIndex || activeState?.groupId != null) { viewModel.moveLayerUp(activeIdx) }
+            BottomLayerIcon(Icons.Rounded.ArrowDownward, "Move Down", activeIdx > 0 || activeState?.groupId != null) { viewModel.moveLayerDown(activeIdx) }
             BottomLayerIcon(Icons.Rounded.ContentCopy, "Duplicate", true) { viewModel.duplicateLayer(activeIdx) }
             BottomLayerIcon(Icons.AutoMirrored.Rounded.MergeType, "Merge Down", activeIdx > 0) { viewModel.mergeLayerDown(activeIdx) }
             BottomLayerIcon(Icons.Rounded.FormatColorFill, "Fill", true) { viewModel.fillLayerWithActiveColor(activeIdx) }
@@ -654,6 +692,86 @@ private fun DockedLayersTab(viewModel: StudioViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { renamingIdx = null }) { Text("Cancel", color = FzColors.TextSecondary) }
+            }
+        )
+    }
+}
+
+private data class LayerRow(val index: Int?, val group: LayerGroup?)
+
+@Composable
+private fun FolderRow(group: LayerGroup, viewModel: StudioViewModel) {
+    var editing by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(FzColors.PanelSurfaceElevated)
+            .border(1.dp, FzColors.PanelBorder, RoundedCornerShape(10.dp))
+            .clickable { viewModel.updateFolder(group.id) { it.copy(collapsed = !it.collapsed) } }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            if (group.collapsed) Icons.Rounded.Folder else Icons.Rounded.FolderOpen,
+            contentDescription = if (group.collapsed) "Open folder" else "Close folder",
+            tint = FzColors.AccentAmber,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            if (group.opacity < 1f) "${group.name} · ${(group.opacity * 100f).roundToInt()}%" else group.name,
+            color = FzColors.TextPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            "Edit",
+            color = FzColors.AccentSky,
+            fontSize = 11.sp,
+            modifier = Modifier.clickable { editing = true }.padding(6.dp)
+        )
+        IconButton(
+            onClick = { viewModel.updateFolder(group.id) { it.copy(visible = !it.visible) } },
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                if (group.visible) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                contentDescription = "Show or hide folder",
+                tint = if (group.visible) FzColors.TextPrimary else FzColors.TextMuted,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+
+    if (editing) {
+        var name by remember { mutableStateOf(group.name) }
+        AlertDialog(
+            onDismissRequest = { editing = false },
+            containerColor = FzColors.PanelSurfaceElevated,
+            title = { Text("Folder", color = FzColors.TextPrimary) },
+            text = {
+                Column {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text("Name") })
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text("Opacity ${(group.opacity * 100f).roundToInt()}%", color = FzColors.TextSecondary, fontSize = 12.sp)
+                    Slider(
+                        value = group.opacity,
+                        onValueChange = { v -> viewModel.updateFolder(group.id) { it.copy(opacity = v) } }
+                    )
+                    TextButton(onClick = { editing = false; viewModel.ungroupFolder(group.id) }) {
+                        Text("Remove folder, keep layers", color = FzColors.AccentAmber)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.updateFolder(group.id) { it.copy(name = name.trim().ifEmpty { it.name }) }
+                    editing = false
+                }) { Text("Done", color = FzColors.AccentSky) }
             }
         )
     }
@@ -936,7 +1054,7 @@ private fun BottomLayerIcon(
     tint: Color = FzColors.TextSecondary,
     onClick: () -> Unit
 ) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(30.dp)) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(27.dp)) {
         Icon(
             imageVector = icon,
             contentDescription = description,

@@ -1,5 +1,8 @@
 package com.fincazerostudio.fzdraw
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -13,7 +16,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -81,6 +86,24 @@ private fun FzDrawApp(viewModel: StudioViewModel) {
         } else {
             viewModel.returnToGallery()
         }
+    }
+
+    val context = LocalContext.current
+    val share = viewModel.shareRequest
+    LaunchedEffect(share) {
+        if (share == null) return@LaunchedEffect
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = share.mime
+            putExtra(Intent.EXTRA_STREAM, share.uri)
+            clipData = ClipData.newRawUri(null, share.uri) // lets the share sheet show a preview
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            context.startActivity(Intent.createChooser(send, "Share artwork"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.showHud("No app here can share this")
+        }
+        viewModel.shareHandled()
     }
 
     Box(

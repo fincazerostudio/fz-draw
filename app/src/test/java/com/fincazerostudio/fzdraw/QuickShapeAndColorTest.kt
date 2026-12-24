@@ -84,7 +84,7 @@ class QuickShapeAndColorTest {
         val slots = com.fincazerostudio.fzdraw.model.PhotoshopToolbarSlots.all
         assertEquals(18, slots.size)
         val totalTools = slots.sumOf { it.tools.size }
-        assertEquals(34, totalTools)
+        assertEquals(35, totalTools)
         assertEquals(com.fincazerostudio.fzdraw.model.DrawingTool.entries.size, totalTools)
     }
 

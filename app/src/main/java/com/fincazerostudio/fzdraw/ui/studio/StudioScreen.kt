@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Create
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -75,6 +76,7 @@ import com.fincazerostudio.fzdraw.model.DrawingGuideMode
 import com.fincazerostudio.fzdraw.model.DrawingTool
 import com.fincazerostudio.fzdraw.model.GradientKind
 import com.fincazerostudio.fzdraw.model.Handedness
+import com.fincazerostudio.fzdraw.model.LiquifyMode
 import com.fincazerostudio.fzdraw.model.SelectionCombineMode
 import com.fincazerostudio.fzdraw.model.ShapeKind
 import com.fincazerostudio.fzdraw.model.SpongeMode
@@ -125,6 +127,22 @@ fun StudioScreen(viewModel: StudioViewModel) {
     }
     val importBrushImgLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importImageAsBrushTip(uri)
+    }
+
+    val referenceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.setReferencePhoto(uri)
+    }
+    var editingTextId by remember { mutableStateOf<String?>(null) }
+    var editingTextColor by remember { mutableStateOf<Int?>(null) }
+    fun startTextEdit(index: Int) {
+        val state = viewModel.layerStates.getOrNull(index) ?: return
+        val data = state.text ?: return
+        viewModel.selectLayer(index)
+        viewModel.textConfig = data.config
+        textInputValue = data.text
+        editingTextColor = data.color
+        editingTextId = state.id
+        pendingTextPos = 0f to 0f
     }
 
     val revision = viewModel.canvasRevision
@@ -179,6 +197,9 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 PsMenuItem("Import Photoshop .ABR Brushes...") { openMenu = TopMenu.NONE; importAbrLauncher.launch(arrayOf("*/*")) }
                                 PsMenuItem("Import Image as Brush Tip...") { openMenu = TopMenu.NONE; importBrushImgLauncher.launch(arrayOf("image/*")) }
                                 HorizontalDivider(color = FzColors.Hairline)
+                                PsMenuItem("Share Picture...") { openMenu = TopMenu.NONE; viewModel.shareCurrent(asPsd = false) }
+                                PsMenuItem("Share Layered .PSD...") { openMenu = TopMenu.NONE; viewModel.shareCurrent(asPsd = true) }
+                                HorizontalDivider(color = FzColors.Hairline)
                                 PsMenuItem("Export As PNG") { openMenu = TopMenu.NONE; viewModel.exportImage(ExportImageFormat.PNG) }
                                 PsMenuItem("Export Transparent PNG") { openMenu = TopMenu.NONE; viewModel.exportImage(ExportImageFormat.PNG_TRANSPARENT) }
                                 PsMenuItem("Export As JPG") { openMenu = TopMenu.NONE; viewModel.exportImage(ExportImageFormat.JPG) }
@@ -217,7 +238,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                         }
 
                         // IMAGE
-                        Box {
+                        if (!viewModel.preferences.simpleMode) Box {
                             MenuBarButton("Image", active = openMenu == TopMenu.IMAGE) { openMenu = TopMenu.IMAGE }
                             DropdownMenu(
                                 expanded = openMenu == TopMenu.IMAGE,
@@ -244,7 +265,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                         }
 
                         // LAYER
-                        Box {
+                        if (!viewModel.preferences.simpleMode) Box {
                             MenuBarButton("Layer", active = openMenu == TopMenu.LAYER) { openMenu = TopMenu.LAYER }
                             DropdownMenu(
                                 expanded = openMenu == TopMenu.LAYER,
@@ -257,6 +278,13 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 HorizontalDivider(color = FzColors.Hairline)
                                 PsMenuItem("Add Layer Mask") { openMenu = TopMenu.NONE; viewModel.addLayerMask() }
                                 PsMenuItem("Toggle Clipping Mask") { openMenu = TopMenu.NONE; viewModel.toggleLayerClippingMask(viewModel.activeLayerIndex) }
+                                PsMenuItem("New Folder from Layer") { openMenu = TopMenu.NONE; viewModel.createFolder() }
+                                if (viewModel.layerStates.getOrNull(viewModel.activeLayerIndex)?.text != null) {
+                                    PsMenuItem("Edit Text...") {
+                                        openMenu = TopMenu.NONE
+                                        startTextEdit(viewModel.activeLayerIndex)
+                                    }
+                                }
                                 PsMenuItem("Merge Down") { openMenu = TopMenu.NONE; viewModel.mergeLayerDown(viewModel.activeLayerIndex) }
                                 PsMenuItem("Flatten Image") { openMenu = TopMenu.NONE; viewModel.flattenImage() }
                                 HorizontalDivider(color = FzColors.Hairline)
@@ -265,7 +293,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                         }
 
                         // SELECT
-                        Box {
+                        if (!viewModel.preferences.simpleMode) Box {
                             MenuBarButton("Select", active = openMenu == TopMenu.SELECT) { openMenu = TopMenu.SELECT }
                             DropdownMenu(
                                 expanded = openMenu == TopMenu.SELECT,
@@ -289,7 +317,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                         }
 
                         // FILTER
-                        Box {
+                        if (!viewModel.preferences.simpleMode) Box {
                             MenuBarButton("Filter", active = openMenu == TopMenu.FILTER) { openMenu = TopMenu.FILTER }
                             DropdownMenu(
                                 expanded = openMenu == TopMenu.FILTER,
@@ -327,13 +355,17 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 PsMenuItem("Fit on Screen", "⌘0") { openMenu = TopMenu.NONE; canvasViewRef?.resetRotationAndFit() }
                                 PsMenuItem("100% Actual Pixels", "⌘1") { openMenu = TopMenu.NONE; canvasViewRef?.zoomTo100Percent() }
                                 HorizontalDivider(color = FzColors.Hairline)
-                                PsMenuItem("Grid & Symmetry Guides...") { openMenu = TopMenu.NONE; viewModel.togglePopover(ActivePopover.GUIDES) }
+                                PsMenuItem(if (viewModel.referencePhoto == null) "Reference Photo..." else "Change Reference Photo...") {
+                                    openMenu = TopMenu.NONE; referenceLauncher.launch(arrayOf("image/*"))
+                                }
+                                PsMenuItem("Time-lapse...") { openMenu = TopMenu.NONE; viewModel.openTimelapse() }
+                                PsMenuItem("Grid, Symmetry & Perspective Guides...") { openMenu = TopMenu.NONE; viewModel.togglePopover(ActivePopover.GUIDES) }
                                 PsMenuItem("Full Screen Mode", "4-Tap") { openMenu = TopMenu.NONE; viewModel.toggleFullscreen() }
                             }
                         }
 
                         // WINDOW
-                        Box {
+                        if (!viewModel.preferences.simpleMode) Box {
                             MenuBarButton("Window", active = openMenu == TopMenu.WINDOW) { openMenu = TopMenu.WINDOW }
                             DropdownMenu(
                                 expanded = openMenu == TopMenu.WINDOW,
@@ -356,6 +388,11 @@ fun StudioScreen(viewModel: StudioViewModel) {
                         }
                     }
 
+                    MenuBarButton(
+                        if (viewModel.preferences.simpleMode) "Show all tools" else "Simple mode",
+                        accent = true
+                    ) { viewModel.setSimpleMode(!viewModel.preferences.simpleMode) }
+
                     // Right quick icons: Palm Rejection, Undo, Redo, Panels
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -375,6 +412,9 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                 tint = if (viewModel.preferences.stylusOnlyDrawing) FzColors.Success else FzColors.TextSecondary,
                                 modifier = Modifier.size(17.dp)
                             )
+                        }
+                        IconButton(onClick = { viewModel.shareCurrent(asPsd = false) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Share, "Share picture", tint = FzColors.TextPrimary, modifier = Modifier.size(17.dp))
                         }
                         IconButton(onClick = { viewModel.undo() }, enabled = viewModel.canUndo, modifier = Modifier.size(32.dp)) {
                             Icon(
@@ -474,8 +514,15 @@ fun StudioScreen(viewModel: StudioViewModel) {
                                     viewModel.showHud("Sampled Color")
                                 }
                                 onTextPlacementRequested = { cx, cy ->
-                                    textInputValue = ""
-                                    pendingTextPos = cx to cy
+                                    // Tapping existing text edits it, tapping anywhere else adds new text
+                                    val existing = viewModel.document?.findTextLayerAt(cx, cy) ?: -1
+                                    if (existing >= 0) {
+                                        startTextEdit(existing)
+                                    } else {
+                                        textInputValue = ""
+                                        editingTextId = null
+                                        pendingTextPos = cx to cy
+                                    }
                                 }
                                 onHudMessage = { msg -> viewModel.showHud(msg) }
                                 onPenPathCountChanged = { cnt -> viewModel.penPathCount = cnt }
@@ -501,6 +548,10 @@ fun StudioScreen(viewModel: StudioViewModel) {
                             view.invalidate()
                         }
                     )
+
+                    viewModel.referencePhoto?.let { photo ->
+                        ReferenceWindow(photo = photo, onClose = { viewModel.clearReferencePhoto() })
+                    }
 
                     if (!viewModel.isFullscreen && viewModel.activePopover != ActivePopover.NONE) {
                         Box(
@@ -642,7 +693,7 @@ fun StudioScreen(viewModel: StudioViewModel) {
                     }
 
                     Text(
-                        text = "${viewModel.activeTool.label} (${viewModel.activeTool.shortcut}) · v4.0 Offline",
+                        text = "${viewModel.activeTool.label} (${viewModel.activeTool.shortcut}) · v${com.fincazerostudio.fzdraw.BuildConfig.VERSION_NAME} Offline",
                         color = FzColors.TextMuted,
                         fontSize = 10.sp
                     )
@@ -668,13 +719,15 @@ fun StudioScreen(viewModel: StudioViewModel) {
         }
     }
 
+    viewModel.timelapseFrames?.let { TimelapseDialog(viewModel, it) }
+
     // Type / Text Layer Dialog
     val textCoords = pendingTextPos
     if (textCoords != null) {
         AlertDialog(
             onDismissRequest = { pendingTextPos = null },
             containerColor = FzColors.PanelSurfaceElevated,
-            title = { Text("Horizontal Type", color = FzColors.TextPrimary, fontWeight = FontWeight.SemiBold) },
+            title = { Text(if (editingTextId != null) "Edit Text" else "Add Text", color = FzColors.TextPrimary, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -683,21 +736,42 @@ fun StudioScreen(viewModel: StudioViewModel) {
                         label = { Text("Enter text") },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Text(
-                        "${viewModel.textConfig.fontStyle.label} · ${viewModel.textConfig.sizePx.roundToInt()} px",
-                        color = FzColors.TextMuted,
-                        fontSize = 11.sp
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        TextFontStyle.entries.forEach { fs ->
+                            OptionPill(fs.label, selected = viewModel.textConfig.fontStyle == fs) {
+                                viewModel.textConfig = viewModel.textConfig.copy(fontStyle = fs)
+                            }
+                        }
+                        OptionPill("Bold", selected = viewModel.textConfig.bold) {
+                            viewModel.textConfig = viewModel.textConfig.copy(bold = !viewModel.textConfig.bold)
+                        }
+                        OptionPill("Italic", selected = viewModel.textConfig.italic) {
+                            viewModel.textConfig = viewModel.textConfig.copy(italic = !viewModel.textConfig.italic)
+                        }
+                    }
+                    CompactOptionSlider(
+                        label = "Size ${viewModel.textConfig.sizePx.roundToInt()}px",
+                        value = viewModel.textConfig.sizePx,
+                        range = 24f..260f,
+                        onValueChange = { s -> viewModel.textConfig = viewModel.textConfig.copy(sizePx = s) }
                     )
+                    if (editingTextId != null) {
+                        OptionPill("Use my current color", selected = editingTextColor == viewModel.activeColor) {
+                            editingTextColor = viewModel.activeColor
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.addTextAt(textInputValue, textCoords.first, textCoords.second)
+                        val id = editingTextId
+                        if (id != null) viewModel.editText(id, textInputValue, editingTextColor ?: viewModel.activeColor)
+                        else viewModel.addTextAt(textInputValue, textCoords.first, textCoords.second)
                         pendingTextPos = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = FzColors.AccentSky, contentColor = Color.White)
-                ) { Text("Commit Type", fontWeight = FontWeight.SemiBold) }
+                ) { Text(if (editingTextId != null) "Save" else "Add", fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingTextPos = null }) { Text("Cancel", color = FzColors.TextSecondary) }
@@ -791,7 +865,7 @@ private fun ToolOptionsBar(
             DrawingTool.ERASER, DrawingTool.BACKGROUND_ERASER, DrawingTool.SMUDGE,
             DrawingTool.CLONE_STAMP, DrawingTool.SPOT_HEAL,
             DrawingTool.DODGE, DrawingTool.BURN, DrawingTool.SPONGE,
-            DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH -> {
+            DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH, DrawingTool.LIQUIFY -> {
                 // Quick Brush Tip dropdown right in the Options Bar (includes all custom + 18 built-in brushes!)
                 if (viewModel.activeTool == DrawingTool.BRUSH || viewModel.activeTool == DrawingTool.ERASER ||
                     viewModel.activeTool == DrawingTool.MIXER_BRUSH
@@ -871,6 +945,12 @@ private fun ToolOptionsBar(
                     )
                 }
 
+                if (viewModel.activeTool == DrawingTool.LIQUIFY) {
+                    LiquifyMode.entries.forEach { mode ->
+                        OptionPill(mode.label, selected = viewModel.liquifyMode == mode) { viewModel.updateLiquifyMode(mode) }
+                    }
+                }
+
                 if (viewModel.activeTool == DrawingTool.SPONGE) {
                     SpongeMode.entries.forEach { sm ->
                         OptionPill(sm.label, selected = viewModel.spongeMode == sm) {
@@ -888,7 +968,7 @@ private fun ToolOptionsBar(
 
                 val strengthLabel = when (viewModel.activeTool) {
                     DrawingTool.DODGE, DrawingTool.BURN -> "Exposure"
-                    DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH, DrawingTool.SMUDGE -> "Strength"
+                    DrawingTool.BLUR_BRUSH, DrawingTool.SHARPEN_BRUSH, DrawingTool.SMUDGE, DrawingTool.LIQUIFY -> "Strength"
                     DrawingTool.SPONGE -> "Flow"
                     else -> "Opacity"
                 }

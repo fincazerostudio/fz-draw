@@ -157,6 +157,18 @@ fun ActionsPopover(
             }
         )
         PrefSwitchRow(
+            title = "Simple Mode",
+            subtitle = "Show only the 8 most-used tools",
+            checked = prefs.simpleMode,
+            onCheckedChange = { viewModel.setSimpleMode(it) }
+        )
+        PrefSwitchRow(
+            title = "Record Time-lapse",
+            subtitle = "Keep small pictures of each artwork as you draw it",
+            checked = prefs.recordTimelapse,
+            onCheckedChange = { on -> viewModel.updatePreferences { it.copy(recordTimelapse = on) } }
+        )
+        PrefSwitchRow(
             title = "Left-Handed Interface",
             subtitle = "Moves Size & Opacity rail to the right edge",
             checked = prefs.handedness == Handedness.LEFT_HANDED,
@@ -296,6 +308,8 @@ fun GuidesPopover(
             .clip(RoundedCornerShape(18.dp))
             .background(FzColors.PanelSurface)
             .border(1.dp, FzColors.PanelBorder, RoundedCornerShape(18.dp))
+            .heightIn(max = 590.dp)
+            .verticalScroll(rememberScrollState())
             .padding(14.dp)
     ) {
         Text(
@@ -337,6 +351,17 @@ fun GuidesPopover(
                         Text("Active", color = FzColors.AccentSky, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     }
                 }
+            }
+        }
+
+        if (viewModel.guideMode == DrawingGuideMode.PERSPECTIVE_1 || viewModel.guideMode == DrawingGuideMode.PERSPECTIVE_2) {
+            Spacer(modifier = Modifier.height(10.dp))
+            GuideSlider("Horizon height", prefs.horizonY, 0f..1f) { v -> viewModel.updatePreferences { it.copy(horizonY = v) } }
+            if (viewModel.guideMode == DrawingGuideMode.PERSPECTIVE_1) {
+                GuideSlider("Vanishing point", prefs.vanishX, 0f..1f) { v -> viewModel.updatePreferences { it.copy(vanishX = v) } }
+            } else {
+                GuideSlider("Left vanishing point", prefs.vanishLeftX, -1f..0.5f) { v -> viewModel.updatePreferences { it.copy(vanishLeftX = v) } }
+                GuideSlider("Right vanishing point", prefs.vanishRightX, 0.5f..2f) { v -> viewModel.updatePreferences { it.copy(vanishRightX = v) } }
             }
         }
 
@@ -421,4 +446,20 @@ private fun PrefSwitchRow(
             )
         )
     }
+}
+
+@Composable
+private fun GuideSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+    Text(label, color = FzColors.TextSecondary, fontSize = 12.sp)
+    Slider(
+        value = value,
+        onValueChange = onChange,
+        valueRange = range,
+        colors = SliderDefaults.colors(
+            thumbColor = FzColors.AccentSky,
+            activeTrackColor = FzColors.AccentSky,
+            inactiveTrackColor = FzColors.Hairline
+        ),
+        modifier = Modifier.height(28.dp)
+    )
 }

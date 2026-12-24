@@ -19,6 +19,7 @@ import com.fincazerostudio.fzdraw.model.BrushKind
 import com.fincazerostudio.fzdraw.model.BrushPreset
 import com.fincazerostudio.fzdraw.model.DrawingGuideMode
 import com.fincazerostudio.fzdraw.model.DrawingTool
+import com.fincazerostudio.fzdraw.model.LiquifyMode
 import com.fincazerostudio.fzdraw.model.SelectionCombineMode
 import com.fincazerostudio.fzdraw.model.SpongeMode
 import java.io.File
@@ -164,6 +165,8 @@ class BrushEngine {
         lastMidY = sample.y
         distanceCarry = 0f
         stampCounter = 0
+        liquifyLastX = sample.x
+        liquifyLastY = sample.y
         hasDirtyBounds = false
         strokeDirtyRect.setEmpty()
 
@@ -286,6 +289,7 @@ class BrushEngine {
             DrawingTool.CLONE_STAMP, DrawingTool.HISTORY_BRUSH -> 0.14f
             DrawingTool.MIXER_BRUSH -> 0.12f
             DrawingTool.PIXEL_PENCIL -> 0.12f
+            DrawingTool.LIQUIFY -> 0.08f
             DrawingTool.SELECTION_BRUSH -> 0.12f
             else -> config.preset.spacing.coerceIn(0.03f, 1.5f)
         }
@@ -445,6 +449,9 @@ class BrushEngine {
                 if (!layer.isEditingMaskActive) {
                     stampSmudgeSingle(layer, fromX, fromY, x, y, pressure, config, selectionClip, outDirty)
                 }
+            }
+            DrawingTool.LIQUIFY -> {
+                if (!layer.isEditingMaskActive) stampLiquify(layer, x, y, pressure, config, selectionClip, outDirty)
             }
             DrawingTool.CLONE_STAMP -> {
                 if (hasCloneSource && !layer.isEditingMaskActive) {
@@ -976,6 +983,49 @@ class BrushEngine {
 
     // --- Dodge, Burn & Sponge Tools (O) ---
 
+    var liquifyMode: LiquifyMode = LiquifyMode.PUSH
+    private var liquifyLastX = 0f
+    private var liquifyLastY = 0f
+
+    private fun stampLiquify(
+        layer: DrawingLayer,
+        cx: Float,
+        cy: Float,
+        pressure: Float,
+        config: ActiveBrushConfig,
+        selectionClip: Path?,
+        outDirty: Rect
+    ) {
+        val dx = cx - liquifyLastX
+        val dy = cy - liquifyLastY
+        liquifyLastX = cx
+        liquifyLastY = cy
+        val radius = (config.size * 0.5f).coerceIn(8f, 200f)
+        val pad = ceil(radius + min(hypot(dx, dy), radius)).toInt() + 2
+        val left = (cx.roundToInt() - pad).coerceAtLeast(0)
+        val top = (cy.roundToInt() - pad).coerceAtLeast(0)
+        val right = (cx.roundToInt() + pad).coerceAtMost(layer.bitmap.width)
+        val bottom = (cy.roundToInt() + pad).coerceAtMost(layer.bitmap.height)
+        val pw = right - left
+        val ph = bottom - top
+        if (pw < 2 || ph < 2) return
+
+        val pixels = IntArray(pw * ph)
+        layer.bitmap.getPixels(pixels, 0, pw, left, top, pw, ph)
+        val warped = LiquifyEngine.warp(
+            pixels, pw, ph, cx - left, cy - top, radius, dx, dy,
+            liquifyMode, config.opacity * (0.4f + 0.6f * pressure), layer.state.alphaLock
+        )
+        val patch = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+        patch.setPixels(warped, 0, pw, 0, 0, pw, ph)
+        drawWithOptionalClip(layer.canvas, selectionClip) {
+            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), replacePatchPaint)
+        }
+        patch.recycle()
+        val dirty = Rect(left, top, right, bottom)
+        if (outDirty.isEmpty) outDirty.set(dirty) else outDirty.union(dirty)
+    }
+
     private fun stampToningBrush(
         layer: DrawingLayer,
         cx: Float,
@@ -1164,7 +1214,8 @@ class BrushEngine {
         val cx = docWidth * 0.5f
         val cy = docHeight * 0.5f
         when (guideMode) {
-            DrawingGuideMode.NONE, DrawingGuideMode.GRID_2D -> {
+            DrawingGuideMode.NONE, DrawingGuideMode.GRID_2D,
+            DrawingGuideMode.PERSPECTIVE_1, DrawingGuideMode.PERSPECTIVE_2 -> {
                 stampSingle(layer, x, y, pressure, tilt, orientation, tool, config, color, selectionClip, outDirty)
             }
             DrawingGuideMode.SYMMETRY_VERTICAL -> {
