@@ -296,6 +296,38 @@ object ImageFiltersEngine {
      */
     fun stackBlurInPlace(pix: IntArray, w: Int, h: Int, radius: Int) {
         if (radius < 1) return
+        // Blur premultiplied colors so invisible (transparent) pixels don't bleed black into edges
+        premultiply(pix)
+        stackBlurChannels(pix, w, h, radius)
+        unpremultiply(pix)
+    }
+
+    private fun premultiply(pix: IntArray) {
+        for (i in pix.indices) {
+            val c = pix[i]
+            val a = c ushr 24
+            if (a == 255) continue
+            val r = (((c ushr 16) and 0xFF) * a + 127) / 255
+            val g = (((c ushr 8) and 0xFF) * a + 127) / 255
+            val b = ((c and 0xFF) * a + 127) / 255
+            pix[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    private fun unpremultiply(pix: IntArray) {
+        for (i in pix.indices) {
+            val c = pix[i]
+            val a = c ushr 24
+            if (a == 255) continue
+            if (a == 0) { pix[i] = 0; continue }
+            val r = min(255, (((c ushr 16) and 0xFF) * 255 + a / 2) / a)
+            val g = min(255, (((c ushr 8) and 0xFF) * 255 + a / 2) / a)
+            val b = min(255, ((c and 0xFF) * 255 + a / 2) / a)
+            pix[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    private fun stackBlurChannels(pix: IntArray, w: Int, h: Int, radius: Int) {
         val wm = w - 1
         val hm = h - 1
         val wh = w * h

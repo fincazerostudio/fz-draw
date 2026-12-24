@@ -60,6 +60,13 @@ class BrushEngine {
     // Reusable scratch buffer for Smudge, Clone Stamp & History Brush
     private var patchBufferBitmap: Bitmap? = null
     private var patchBufferCanvas: Canvas? = null
+    // Swaps retouched pixels in directly. Drawing them on top instead would make see-through paint more solid.
+    private val replacePatchPaint = Paint().apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
+    private val blendMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+    }
     private val radialMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
@@ -514,10 +521,19 @@ class BrushEngine {
             val sz = max(1, config.size.roundToInt())
             val left = (px - sz * 0.5f).roundToInt()
             val top = (py - sz * 0.5f).roundToInt()
+            val maskCanvas = if (layer.isEditingMaskActive) layer.maskCanvas else null
+            val targetCanvas = maskCanvas ?: layer.canvas
             pixelPaint.color = color or 0xFF000000.toInt()
             pixelPaint.alpha = (config.opacity * 255f).toInt().coerceIn(8, 255)
-            pixelPaint.blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
-            val targetCanvas = if (layer.isEditingMaskActive && layer.maskCanvas != null) layer.maskCanvas!! else layer.canvas
+            pixelPaint.blendMode = when {
+                // On a mask, dark colors hide and light colors reveal
+                maskCanvas != null -> {
+                    val lum = 0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)
+                    if (lum < 127.5f) BlendMode.DST_OUT else BlendMode.SRC_OVER
+                }
+                layer.state.alphaLock -> BlendMode.SRC_ATOP
+                else -> BlendMode.SRC_OVER
+            }
             drawWithOptionalClip(targetCanvas, selectionClip) {
                 targetCanvas.drawRect(left.toFloat(), top.toFloat(), (left + sz).toFloat(), (top + sz).toFloat(), pixelPaint)
             }
@@ -533,6 +549,14 @@ class BrushEngine {
                 drawOne(docWidth - x, y)
                 drawOne(x, docHeight - y)
                 drawOne(docWidth - x, docHeight - y)
+            }
+            DrawingGuideMode.SYMMETRY_RADIAL -> {
+                val mx = docWidth * 0.5f; val my = docHeight * 0.5f
+                for (k in 1 until 8) {
+                    val ang = (2.0 * PI * k / 8.0).toFloat()
+                    val dx = x - mx; val dy = y - my
+                    drawOne(mx + dx * cos(ang) - dy * sin(ang), my + dx * sin(ang) + dy * cos(ang))
+                }
             }
             else -> Unit
         }
@@ -601,7 +625,7 @@ class BrushEngine {
         val patch = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         patch.setPixels(pixels, 0, pw, 0, 0, pw, ph)
         drawWithOptionalClip(layer.canvas, selectionClip) {
-            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), null)
+            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), replacePatchPaint)
         }
         patch.recycle()
         val dirty = Rect(left, top, right, bottom)
@@ -706,10 +730,9 @@ class BrushEngine {
         bufCanvas.drawRect(0f, 0f, diameter.toFloat(), diameter.toFloat(), radialMaskPaint)
 
         stampPaint.colorFilter = null
-        stampPaint.blendMode = BlendMode.SRC_OVER
-        stampPaint.alpha = (config.opacity * (0.4f + 0.6f * pressure) * 255f).toInt().coerceIn(20, 255)
+        val strength = (config.opacity * (0.4f + 0.6f * pressure) * 255f).toInt().coerceIn(20, 255)
         drawWithOptionalClip(layer.canvas, selectionClip) {
-            layer.canvas.drawBitmap(buf, dstX - half, dstY - half, stampPaint)
+            blendPatchBuffer(layer.canvas, buf, dstX - half, dstY - half, strength)
         }
         unionDirtyCircle(outDirty, dstX, dstY, half + 2)
     }
@@ -944,7 +967,7 @@ class BrushEngine {
         val patch = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         patch.setPixels(outPixels, 0, pw, 0, 0, pw, ph)
         drawWithOptionalClip(layer.canvas, selectionClip) {
-            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), null)
+            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), replacePatchPaint)
         }
         patch.recycle()
         val dirty = Rect(left, top, right, bottom)
@@ -1027,7 +1050,7 @@ class BrushEngine {
         val patch = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         patch.setPixels(pixels, 0, pw, 0, 0, pw, ph)
         drawWithOptionalClip(layer.canvas, selectionClip) {
-            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), null)
+            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), replacePatchPaint)
         }
         patch.recycle()
         val dirty = Rect(left, top, right, bottom)
@@ -1101,7 +1124,7 @@ class BrushEngine {
         val patch = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         patch.setPixels(orig, 0, pw, 0, 0, pw, ph)
         drawWithOptionalClip(layer.canvas, selectionClip) {
-            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), null)
+            layer.canvas.drawBitmap(patch, left.toFloat(), top.toFloat(), replacePatchPaint)
         }
         patch.recycle()
         val dirty = Rect(left, top, right, bottom)
@@ -1351,12 +1374,34 @@ class BrushEngine {
         bufCanvas.drawRect(0f, 0f, diameter.toFloat(), diameter.toFloat(), radialMaskPaint)
 
         stampPaint.colorFilter = null
-        stampPaint.blendMode = if (layer.state.alphaLock) BlendMode.SRC_ATOP else BlendMode.SRC_OVER
-        stampPaint.alpha = (config.opacity * (0.35f + 0.55f * pressure) * 255f).toInt().coerceIn(20, 235)
+        val strength = (config.opacity * (0.35f + 0.55f * pressure) * 255f).toInt().coerceIn(20, 235)
         drawWithOptionalClip(layer.canvas, selectionClip) {
-            layer.canvas.drawBitmap(buf, toX - half, toY - half, stampPaint)
+            if (layer.state.alphaLock) {
+                stampPaint.blendMode = BlendMode.SRC_ATOP
+                stampPaint.alpha = strength
+                layer.canvas.drawBitmap(buf, toX - half, toY - half, stampPaint)
+            } else {
+                blendPatchBuffer(layer.canvas, buf, toX - half, toY - half, strength)
+            }
         }
         unionDirtyCircle(outDirty, toX, toY, half + 2)
+    }
+
+    /**
+     * Mixes [buf] (already faded by [radialMaskPaint]) into the canvas: first removes the same share of
+     * the existing pixels, then adds the new ones. Transparency is mixed too, instead of piling up.
+     */
+    private fun blendPatchBuffer(canvas: Canvas, buf: Bitmap, x: Float, y: Float, strength: Int) {
+        val sc = canvas.save()
+        canvas.translate(x, y)
+        blendMaskPaint.shader = radialMaskPaint.shader
+        blendMaskPaint.alpha = strength
+        canvas.drawRect(0f, 0f, buf.width.toFloat(), buf.height.toFloat(), blendMaskPaint)
+        stampPaint.colorFilter = null
+        stampPaint.blendMode = BlendMode.PLUS
+        stampPaint.alpha = strength
+        canvas.drawBitmap(buf, 0f, 0f, stampPaint)
+        canvas.restoreToCount(sc)
     }
 
     private fun ensurePatchBuffer(diameter: Int): Pair<Bitmap, Canvas> {

@@ -9,6 +9,7 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import kotlin.math.min
@@ -21,6 +22,10 @@ import kotlin.math.min
  * - Reads standard 8-bit RGB/RGBA PSDs (both raw and PackBits RLE) back into CanvasDocument.
  */
 object PsdCodec {
+
+    private const val MAX_DIMENSION = 4096
+    private const val MAX_LAYER_PIXELS = 64L * 1024 * 1024
+    private const val MAX_TOTAL_LAYER_BYTES = 1024L * 1024 * 1024
 
     fun writePsd(doc: CanvasDocument, out: OutputStream) {
         val dos = DataOutputStream(BufferedOutputStream(out))
@@ -176,18 +181,24 @@ object PsdCodec {
         require(version == 1) { "Unsupported PSD version $version (PSB not supported yet)" }
         dis.skipBytes(6)
         val numChannels = dis.readUnsignedShort()
-        val height = dis.readInt().coerceIn(1, 4096)
-        val width = dis.readInt().coerceIn(1, 4096)
+        val height = dis.readInt()
+        val width = dis.readInt()
+        require(numChannels in 1..56 && width >= 1 && height >= 1) { "Damaged PSD header" }
+        require(width <= MAX_DIMENSION && height <= MAX_DIMENSION) {
+            "$width × $height is too big (limit is $MAX_DIMENSION × $MAX_DIMENSION)"
+        }
         val depth = dis.readUnsignedShort()
         val colorMode = dis.readUnsignedShort()
         require(depth == 8 && colorMode == 3) { "Only 8-bit RGB PSD files are supported" }
 
         // Skip Color Mode Data
         val colorModeLen = dis.readInt()
+        require(colorModeLen >= 0) { "Damaged PSD file" }
         skipFully(dis, colorModeLen.toLong())
 
         // Skip Image Resources
         val resourcesLen = dis.readInt()
+        require(resourcesLen >= 0) { "Damaged PSD file" }
         skipFully(dis, resourcesLen.toLong())
 
         // Layer and Mask Information Section
@@ -195,13 +206,13 @@ object PsdCodec {
         val loadedLayers = mutableListOf<DrawingLayer>()
 
         if (layerMaskSectionLen > 0) {
-            val sectionBytes = ByteArray(layerMaskSectionLen)
-            dis.readFully(sectionBytes)
+            val sectionBytes = readExactly(dis, layerMaskSectionLen)
             val ldis = DataInputStream(sectionBytes.inputStream())
             val layerInfoLen = ldis.readInt()
             if (layerInfoLen > 0) {
                 val rawCount = ldis.readShort().toInt()
                 val layerCount = kotlin.math.abs(rawCount)
+                val canvasBytes = width.toLong() * height * 4
 
                 data class ParsedRecord(
                     val top: Int,
@@ -227,6 +238,7 @@ object PsdCodec {
                     for (c in 0 until chCount) {
                         val chId = ldis.readShort().toInt()
                         val chLen = ldis.readInt()
+                        require(chLen >= 0) { "Damaged PSD layer" }
                         chInfos.add(chId to chLen)
                     }
                     val bim = ByteArray(4)
@@ -241,6 +253,7 @@ object PsdCodec {
                     ldis.readUnsignedByte() // filler
 
                     val extraLen = ldis.readInt()
+                    require(extraLen in 0..ldis.available()) { "Damaged PSD layer" }
                     val extraBytes = ByteArray(extraLen)
                     ldis.readFully(extraBytes)
                     val layerName = parseLayerNameFromExtra(extraBytes) ?: "Layer ${i + 1}"
@@ -251,14 +264,20 @@ object PsdCodec {
                 }
 
                 for (rec in records) {
-                    val lw = (rec.right - rec.left).coerceAtLeast(0)
-                    val lh = (rec.bottom - rec.top).coerceAtLeast(0)
+                    val layerW = (rec.right.toLong() - rec.left).coerceAtLeast(0)
+                    val layerH = (rec.bottom.toLong() - rec.top).coerceAtLeast(0)
+                    require(layerW <= 300_000 && layerH <= 300_000 && layerW * layerH <= MAX_LAYER_PIXELS) {
+                        "A layer in this PSD is too big"
+                    }
+                    val lw = layerW.toInt()
+                    val lh = layerH.toInt()
                     val channelData = HashMap<Int, ByteArray>()
                     for ((chId, chLen) in rec.channelInfos) {
                         if (chLen < 2) {
                             skipFully(ldis, chLen.toLong())
                             continue
                         }
+                        require(chLen <= ldis.available()) { "Damaged PSD layer" }
                         val block = ByteArray(chLen)
                         ldis.readFully(block)
                         if (lw > 0 && lh > 0 && chId in -1..2) {
@@ -266,8 +285,13 @@ object PsdCodec {
                         }
                     }
 
+                    // Folder markers and adjustment layers hold no pixels, so don't spend memory on them
+                    if (lw == 0 || lh == 0) continue
+                    require((loadedLayers.size + 1) * canvasBytes <= MAX_TOTAL_LAYER_BYTES) {
+                        "This PSD has too many layers for a tablet"
+                    }
                     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                    if (lw > 0 && lh > 0) {
+                    run {
                         val rCh = channelData[0]
                         val gCh = channelData[1]
                         val bCh = channelData[2]
@@ -322,6 +346,8 @@ object PsdCodec {
                         }
                     }
                 }
+            } else {
+                throw IllegalArgumentException("This PSD uses unsupported compression")
             }
             val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val pixels = IntArray(planeSize)
@@ -379,6 +405,8 @@ object PsdCodec {
                 System.arraycopy(dec, 0, out, offset, min(w, out.size - offset))
                 offset += w
             }
+        } else {
+            throw IllegalArgumentException("This PSD uses unsupported compression")
         }
         return out
     }
@@ -460,6 +488,23 @@ object PsdCodec {
             }
         }
         return out
+    }
+
+    /**
+     * Reads [length] bytes in small pieces. The length comes from the file, so it can't be trusted:
+     * reserving it all up front would let a tiny fake file use up the tablet's memory.
+     */
+    private fun readExactly(input: InputStream, length: Int): ByteArray {
+        val out = ByteArrayOutputStream(min(length, 64 * 1024))
+        val buffer = ByteArray(64 * 1024)
+        var remaining = length
+        while (remaining > 0) {
+            val n = input.read(buffer, 0, min(buffer.size, remaining))
+            if (n < 0) throw EOFException("PSD file is cut short")
+            out.write(buffer, 0, n)
+            remaining -= n
+        }
+        return out.toByteArray()
     }
 
     private fun skipFully(dis: DataInputStream, bytes: Long) {

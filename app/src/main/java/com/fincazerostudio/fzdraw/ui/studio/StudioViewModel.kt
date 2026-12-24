@@ -1,10 +1,14 @@
 package com.fincazerostudio.fzdraw.ui.studio
 
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
+import android.util.Log
+import android.view.KeyEvent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -34,8 +38,11 @@ import com.fincazerostudio.fzdraw.model.SelectionCombineMode
 import com.fincazerostudio.fzdraw.model.ShapeToolConfig
 import com.fincazerostudio.fzdraw.model.StudioPreferences
 import com.fincazerostudio.fzdraw.model.TextToolConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,6 +68,9 @@ enum class AppScreen {
     GALLERY,
     STUDIO
 }
+
+// Outlives the screen, so a save that has started always finishes even if the app is being closed
+private val saveScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -208,6 +218,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var autosaveJob: Job? = null
 
     init {
+        val memory = ActivityManager.MemoryInfo()
+        (application.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memory)
+        CanvasDocument.maxHistoryBytes = (memory.totalMem / 20).coerceIn(96L * 1024 * 1024, 384L * 1024 * 1024)
         preferences = storage.loadPreferences()
         palettes = storage.loadPalettes()
         customBrushes = storage.loadCustomBrushes()
@@ -223,17 +236,64 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Project & File Operations ---
 
+    /** Runs slow work behind the loading screen, and shows a message instead of crashing if it fails. */
+    private fun launchBusy(errorMessage: String, block: suspend () -> Unit) {
+        if (isLoadingDocument) return
+        viewModelScope.launch {
+            isLoadingDocument = true
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("FZDraw", errorMessage, e)
+                showHud(errorMessage)
+            } catch (e: OutOfMemoryError) {
+                Log.e("FZDraw", errorMessage, e)
+                showHud("Not enough memory: $errorMessage")
+            } finally {
+                isLoadingDocument = false
+                isComputingFilter = false
+            }
+        }
+    }
+
+    /** Shows [doc] on the canvas and clears anything that belonged to the document shown before it. */
+    private fun showDocument(doc: CanvasDocument) {
+        selectionManager.deselect()
+        quickMaskBitmap?.let { if (!it.isRecycled) it.recycle() }
+        quickMaskBitmap = null
+        quickMaskMode = false
+        brushEngine.historySnapshotBitmap = null
+        document = doc
+        syncDocumentState()
+    }
+
+    /** Swaps in the result of Crop / Rotate / Flatten, keeping the original so it can be undone. */
+    private fun replaceDocument(old: CanvasDocument, new: CanvasDocument, label: String) {
+        new.linkPrevious(old, label)
+        showDocument(new)
+        scheduleAutosave()
+    }
+
+    /** Saves and frees the open document. Returns false, leaving it open, if it could not be saved. */
+    private suspend fun closeCurrentDocument(): Boolean {
+        val doc = document ?: return true
+        clearPendingAdjustmentsPreview()
+        if (!saveCurrentDocumentNow()) return false
+        autosaveJob?.cancel()
+        document = null
+        doc.recycle()
+        return true
+    }
+
     fun refreshProjects() {
         viewModelScope.launch { projects = storage.listProjects() }
     }
 
-    fun createNewProject(title: String, width: Int, height: Int, bgColor: Int = Color.WHITE) {
-        viewModelScope.launch {
-            isLoadingDocument = true
-            clearPendingAdjustmentsPreview()
-            saveCurrentDocumentNow()
-            document?.recycle()
-            selectionManager.deselect()
+    fun createNewProject(title: String, width: Int, height: Int, bgColor: Int = Color.WHITE) =
+        launchBusy("Could not create artwork") {
+            if (!closeCurrentDocument()) return@launchBusy
             val newDoc = CanvasDocument(
                 title = title.trim().ifEmpty { "Artwork ${projects.size + 1}" },
                 width = width.coerceIn(256, 4096),
@@ -241,55 +301,45 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 backgroundColor = bgColor,
                 backgroundVisible = true
             )
-            document = newDoc
-            syncDocumentState()
+            showDocument(newDoc)
             activePopover = ActivePopover.NONE
             isFullscreen = false
             currentScreen = AppScreen.STUDIO
-            isLoadingDocument = false
-            storage.saveDocument(newDoc)
-            refreshProjects()
             showHud("Created ${newDoc.width} × ${newDoc.height}")
-        }
-    }
-
-    fun openPhotoAsNewDocument(uri: Uri) {
-        viewModelScope.launch {
-            isLoadingDocument = true
-            clearPendingAdjustmentsPreview()
             saveCurrentDocumentNow()
-            val bmp = storage.decodeBitmapFromUri(uri, maxDim = 3072)
-            if (bmp == null) {
-                isLoadingDocument = false
-                showHud("Could not decode image")
-                return@launch
-            }
-            document?.recycle()
-            selectionManager.deselect()
-            val photoLayer = DrawingLayer(LayerState(name = "Photo"), bmp)
-            val newDoc = CanvasDocument(
+            refreshProjects()
+        }
+
+    fun openPhotoAsNewDocument(uri: Uri) = launchBusy("Could not open photo") {
+        val bmp = storage.decodeBitmapFromUri(uri, maxDim = 3072)
+        if (bmp == null) {
+            showHud("Could not decode image")
+            return@launchBusy
+        }
+        if (!closeCurrentDocument()) {
+            bmp.recycle()
+            return@launchBusy
+        }
+        showDocument(
+            CanvasDocument(
                 title = "Photo Edit ${projects.size + 1}",
                 width = bmp.width,
                 height = bmp.height,
                 backgroundColor = Color.WHITE,
                 backgroundVisible = false,
-                initialLayers = listOf(photoLayer)
+                initialLayers = listOf(DrawingLayer(LayerState(name = "Photo"), bmp))
             )
-            document = newDoc
-            syncDocumentState()
-            activePopover = ActivePopover.NONE
-            currentScreen = AppScreen.STUDIO
-            isLoadingDocument = false
-            storage.saveDocument(newDoc)
-            refreshProjects()
-            showHud("Opened Photo (${bmp.width} × ${bmp.height})")
-        }
+        )
+        activePopover = ActivePopover.NONE
+        currentScreen = AppScreen.STUDIO
+        showHud("Opened Photo (${bmp.width} × ${bmp.height})")
+        saveCurrentDocumentNow()
+        refreshProjects()
     }
 
     fun placePhotoAsNewLayer(uri: Uri) {
         val doc = document ?: return
-        viewModelScope.launch {
-            isLoadingDocument = true
+        launchBusy("Could not place photo") {
             val bmp = storage.decodeBitmapFromUri(uri, maxDim = 3072)
             if (bmp != null) {
                 doc.placeBitmapAsNewLayer(bmp, "Placed Photo")
@@ -300,82 +350,66 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 showHud("Could not read image")
             }
-            isLoadingDocument = false
         }
     }
 
-    fun importPsdDocument(uri: Uri) {
-        viewModelScope.launch {
-            isLoadingDocument = true
-            clearPendingAdjustmentsPreview()
-            saveCurrentDocumentNow()
-            val result = storage.importPsdFromUri(uri, "PSD ${projects.size + 1}")
-            result.onSuccess { psdDoc ->
-                document?.recycle()
-                selectionManager.deselect()
-                document = psdDoc
-                syncDocumentState()
-                activePopover = ActivePopover.NONE
-                currentScreen = AppScreen.STUDIO
-                storage.saveDocument(psdDoc)
-                refreshProjects()
-                showHud("Opened PSD (${psdDoc.layers.size} layers)")
-            }.onFailure { err ->
-                showHud("PSD import failed: ${err.localizedMessage ?: "unsupported"}")
+    fun importPsdDocument(uri: Uri) = launchBusy("Could not open PSD") {
+        storage.importPsdFromUri(uri, "PSD ${projects.size + 1}").onSuccess { psdDoc ->
+            if (!closeCurrentDocument()) {
+                psdDoc.recycle()
+                return@launchBusy
             }
-            isLoadingDocument = false
-        }
-    }
-
-    fun openProject(projectId: String) {
-        viewModelScope.launch {
-            isLoadingDocument = true
-            clearPendingAdjustmentsPreview()
-            saveCurrentDocumentNow()
-            document?.recycle()
-            selectionManager.deselect()
-            val loaded = storage.loadDocument(projectId)
-            if (loaded != null) {
-                document = loaded
-                syncDocumentState()
-                activePopover = ActivePopover.NONE
-                isFullscreen = false
-                currentScreen = AppScreen.STUDIO
-            } else {
-                showHud("Could not open artwork")
-            }
-            isLoadingDocument = false
-        }
-    }
-
-    fun returnToGallery() {
-        viewModelScope.launch {
-            clearPendingAdjustmentsPreview()
+            showDocument(psdDoc)
             activePopover = ActivePopover.NONE
-            isFullscreen = false
+            currentScreen = AppScreen.STUDIO
+            showHud("Opened PSD (${psdDoc.layers.size} layers)")
             saveCurrentDocumentNow()
+            refreshProjects()
+        }.onFailure { err ->
+            showHud("PSD import failed: ${err.localizedMessage ?: "unsupported"}", 5000L)
+        }
+    }
+
+    fun openProject(projectId: String) = launchBusy("Could not open artwork") {
+        if (!closeCurrentDocument()) return@launchBusy
+        val loaded = storage.loadDocument(projectId)
+        if (loaded == null) {
+            showHud("Could not open artwork")
+            return@launchBusy
+        }
+        showDocument(loaded)
+        activePopover = ActivePopover.NONE
+        isFullscreen = false
+        currentScreen = AppScreen.STUDIO
+        if (loaded.damagedLayerNames.isNotEmpty()) {
+            showHud("Could not fully read: ${loaded.damagedLayerNames.joinToString()}. The original files were kept.", 8000L)
+        }
+    }
+
+    fun returnToGallery() = launchBusy("Could not return to gallery") {
+        clearPendingAdjustmentsPreview()
+        activePopover = ActivePopover.NONE
+        isFullscreen = false
+        // If saving failed, stay here so the artwork can still be exported
+        if (saveCurrentDocumentNow()) {
             currentScreen = AppScreen.GALLERY
             refreshProjects()
         }
     }
 
-    fun duplicateProject(projectId: String) {
-        viewModelScope.launch {
-            storage.duplicateProject(projectId)
-            refreshProjects()
-            showHud("Artwork duplicated")
-        }
+    fun duplicateProject(projectId: String) = launchBusy("Could not duplicate artwork") {
+        storage.duplicateProject(projectId)
+        refreshProjects()
+        showHud("Artwork duplicated")
     }
 
-    fun renameProject(projectId: String, newTitle: String) {
-        viewModelScope.launch {
-            storage.renameProject(projectId, newTitle)
-            if (document?.id == projectId) {
-                document?.title = newTitle.trim().ifEmpty { "Untitled Artwork" }
-                documentTitle = document?.title ?: documentTitle
-            }
-            refreshProjects()
+    fun renameProject(projectId: String, newTitle: String) = launchBusy("Could not rename artwork") {
+        storage.renameProject(projectId, newTitle)
+        if (document?.id == projectId) {
+            document?.title = newTitle.trim().ifEmpty { "Untitled Artwork" }
+            documentTitle = document?.title ?: documentTitle
         }
+        refreshProjects()
     }
 
     fun renameCurrentDocument(newTitle: String) {
@@ -385,16 +419,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         scheduleAutosave()
     }
 
-    fun deleteProject(projectId: String) {
-        viewModelScope.launch {
-            if (document?.id == projectId) {
-                document?.recycle()
-                document = null
-            }
-            storage.deleteProject(projectId)
-            refreshProjects()
-            showHud("Artwork deleted")
+    fun deleteProject(projectId: String) = launchBusy("Could not delete artwork") {
+        val doc = document
+        if (doc?.id == projectId) {
+            autosaveJob?.cancel()
+            document = null
+            doc.recycle()
         }
+        storage.deleteProject(projectId)
+        refreshProjects()
+        showHud("Artwork deleted")
     }
 
     // --- Tools & Brushes ---
@@ -462,10 +496,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             backgroundVisible = doc.backgroundVisible,
             initialLayers = listOf(DrawingLayer(LayerState(name = "Background"), flat))
         )
-        doc.recycle()
-        document = newDoc
-        syncDocumentState()
-        scheduleAutosave()
+        replaceDocument(doc, newDoc, "Flatten Image")
         showHud("Flattened Image")
     }
 
@@ -864,33 +895,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         clearPendingAdjustmentsPreview()
-        selectionManager.deselect()
-        doc.recycle()
-        document = cropped
+        replaceDocument(doc, cropped, "Crop")
         activeTool = DrawingTool.BRUSH
-        syncDocumentState()
-        scheduleAutosave()
         showHud("Cropped to ${cropped.width} × ${cropped.height}")
     }
 
     fun rotateCanvas90(clockwise: Boolean) {
         val doc = document ?: return
         clearPendingAdjustmentsPreview()
-        selectionManager.deselect()
-        val rotated = doc.createRotated90Document(clockwise)
-        doc.recycle()
-        document = rotated
-        syncDocumentState()
-        scheduleAutosave()
+        replaceDocument(doc, doc.createRotated90Document(clockwise), "Rotate 90°")
         showHud(if (clockwise) "Rotated 90° CW" else "Rotated 90° CCW")
     }
 
     // --- Live Adjustments & Filters ---
 
     fun updatePendingAdjustments(transform: (ImageAdjustments) -> ImageAdjustments) {
+        val doc = document ?: return
+        if (doc.activeLayer.state.locked) {
+            showHud("Layer is locked")
+            return
+        }
         val next = transform(pendingAdjustments)
         pendingAdjustments = next
-        val doc = document ?: return
         val layer = doc.activeLayer
         val layerId = layer.state.id
 
@@ -922,30 +948,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun applyPendingAdjustments() {
-        val doc = document ?: return
         val adj = pendingAdjustments
         if (adj.isIdentity) return
         filterPreviewJob?.cancel()
-        viewModelScope.launch {
-            isComputingFilter = true
-            val srcCopy = doc.activeLayer.copyBitmap()
-            val selCopy = selectionManager.selectionPath?.let { android.graphics.Path(it) }
-            val result = withContext(Dispatchers.Default) {
-                val res = ImageFiltersEngine.applyAdjustments(srcCopy, adj, selCopy)
-                srcCopy.recycle()
-                res
-            }
-            doc.commitActiveLayerReplacement(result, "Color/Filter Adjust")
-            pendingAdjustments = ImageAdjustments()
-            isComputingFilter = false
-            syncDocumentState()
-            scheduleAutosave()
-            showHud("Adjustments Applied")
+        runFilter("Color/Filter Adjust", "Adjustments Applied") { bmp, sel ->
+            ImageFiltersEngine.applyAdjustments(bmp, adj, sel)
         }
     }
 
     fun clearPendingAdjustmentsPreview() {
         filterPreviewJob?.cancel()
+        isComputingFilter = false
         pendingAdjustments = ImageAdjustments()
         document?.setLayerPreviewBitmap(null, null)
         canvasRevision++
@@ -976,22 +989,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun runQuickFilter(label: String, op: (Bitmap, android.graphics.Path?) -> Bitmap) {
-        val doc = document ?: return
+        if (document == null) return
         clearPendingAdjustmentsPreview()
-        viewModelScope.launch {
+        runFilter(label, "$label Applied", op)
+    }
+
+    private fun runFilter(label: String, doneMessage: String, op: (Bitmap, android.graphics.Path?) -> Bitmap) {
+        val doc = document ?: return
+        val layer = doc.activeLayer
+        if (layer.state.locked) {
+            showHud("Layer is locked")
+            return
+        }
+        val layerId = layer.state.id
+        launchBusy("Could not apply filter") {
             isComputingFilter = true
-            val srcCopy = doc.activeLayer.copyBitmap()
+            val srcCopy = layer.copyBitmap()
             val selCopy = selectionManager.selectionPath?.let { android.graphics.Path(it) }
             val result = withContext(Dispatchers.Default) {
-                val out = op(srcCopy, selCopy)
-                srcCopy.recycle()
-                out
+                try { op(srcCopy, selCopy) } finally { srcCopy.recycle() }
             }
-            doc.commitActiveLayerReplacement(result, label)
-            isComputingFilter = false
+            val applied = doc.commitLayerReplacement(layerId, result, label)
+            pendingAdjustments = ImageAdjustments()
             syncDocumentState()
-            scheduleAutosave()
-            showHud("$label Applied")
+            if (applied) {
+                scheduleAutosave()
+                showHud(doneMessage)
+            }
         }
     }
 
@@ -1057,6 +1081,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             syncDocumentState()
             scheduleAutosave()
             showHud("Merged Down")
+        } else if (index > 0) {
+            showHud("Can't merge into or from a hidden or locked layer")
         }
     }
 
@@ -1205,26 +1231,79 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun undo() {
+        if (isLoadingDocument) return
         clearPendingAdjustmentsPreview()
-        if (document?.undo() == true) {
+        val doc = document ?: return
+        val previous = doc.previousDocument
+        if (doc.hasOwnUndo) {
+            if (!doc.undo()) return
             syncDocumentState()
-            scheduleAutosave()
-            showHud("Undo")
-        }
+        } else if (previous != null) {
+            previous.title = doc.title
+            showDocument(previous)
+        } else return
+        scheduleAutosave()
+        showHud("Undo")
     }
 
     fun redo() {
+        if (isLoadingDocument) return
         clearPendingAdjustmentsPreview()
-        if (document?.redo() == true) {
+        val doc = document ?: return
+        val next = doc.nextDocument
+        if (doc.hasOwnRedo) {
+            if (!doc.redo()) return
             syncDocumentState()
-            scheduleAutosave()
-            showHud("Redo")
+        } else if (next != null) {
+            next.title = doc.title
+            showDocument(next)
+        } else return
+        scheduleAutosave()
+        showHud("Redo")
+    }
+
+    /** Android is running low on memory: let go of the biggest thing we can live without. */
+    fun onLowMemory() {
+        document?.dropPreviousDocument()
+        syncDocumentState()
+    }
+
+    /** Keyboard shortcuts for tablets with a keyboard case. Returns true if the key was used. */
+    fun handleShortcut(keyCode: Int, ctrl: Boolean, shift: Boolean): Boolean {
+        if (currentScreen != AppScreen.STUDIO || isLoadingDocument) return false
+        if (ctrl) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_Z -> if (shift) redo() else undo()
+                KeyEvent.KEYCODE_A -> selectAll()
+                KeyEvent.KEYCODE_D -> deselect()
+                KeyEvent.KEYCODE_J -> duplicateSelectionToNewLayer()
+                else -> return false
+            }
+            return true
         }
+        when (keyCode) {
+            KeyEvent.KEYCODE_X -> swapFgBgColors()
+            KeyEvent.KEYCODE_D -> resetDefaultBwColors()
+            KeyEvent.KEYCODE_Q -> toggleQuickMaskMode()
+            KeyEvent.KEYCODE_F5 -> {
+                isRightInspectorOpen = true
+                inspectorTab = InspectorTab.BRUSHES
+            }
+            in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> {
+                // Pressing the same letter again moves to the next tool that shares it
+                val letter = ('A' + (keyCode - KeyEvent.KEYCODE_A)).toString()
+                val tools = DrawingTool.entries.filter { it.shortcut == letter }
+                if (tools.isEmpty()) return false
+                selectTool(tools[(tools.indexOf(activeTool) + 1) % tools.size])
+            }
+            else -> return false
+        }
+        return true
     }
 
     fun exportImage(format: ExportImageFormat) {
         val doc = document ?: return
-        viewModelScope.launch {
+        launchBusy("Export failed") {
             showHud("Exporting ${format.label}...")
             val res = storage.exportImageToGallery(doc, format)
             res.onSuccess { name -> showHud("Saved to Pictures/FZ Draw/$name") }
@@ -1234,7 +1313,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun exportPsd() {
         val doc = document ?: return
-        viewModelScope.launch {
+        launchBusy("PSD export failed") {
             showHud("Writing layered PSD...")
             val res = storage.exportPsdToDownloads(doc)
             res.onSuccess { name -> showHud("Saved PSD to Downloads/FZ Draw/$name") }
@@ -1242,11 +1321,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun showHud(message: String) {
+    fun showHud(message: String, durationMs: Long = 1800L) {
         hudMessage = message
         hudJob?.cancel()
         hudJob = viewModelScope.launch {
-            delay(1800L)
+            delay(durationMs)
             hudMessage = null
         }
     }
@@ -1271,18 +1350,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         autosaveJob?.cancel()
         autosaveJob = viewModelScope.launch {
             delay(1800L)
-            saveCurrentDocumentNow()
+            saveInBackground()
         }
     }
 
-    suspend fun saveCurrentDocumentNow() {
-        val doc = document ?: return
-        storage.saveDocument(doc)
+    fun saveInBackground() {
+        saveScope.launch { saveCurrentDocumentNow() }
+    }
+
+    /** Returns false, and tells the user, if the open artwork could not be saved. */
+    private suspend fun saveCurrentDocumentNow(): Boolean {
+        val doc = document ?: return true
+        return try {
+            val saved = storage.saveDocument(doc) != null || doc.isRecycled
+            if (!saved) showHud("NOT SAVED: please try again", 6000L)
+            saved
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("FZDraw", "Save failed", e)
+            showHud("NOT SAVED: ${e.localizedMessage ?: "storage error"}", 6000L)
+            false
+        } catch (e: OutOfMemoryError) {
+            Log.e("FZDraw", "Save failed", e)
+            showHud("NOT SAVED: not enough memory", 6000L)
+            false
+        }
     }
 
     override fun onCleared() {
         super.onCleared()
         brushEngine.recycle()
-        document?.recycle()
+        val doc = document ?: return
+        saveScope.launch {
+            saveCurrentDocumentNow()
+            doc.recycle()
+        }
     }
 }

@@ -4,8 +4,14 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.fincazerostudio.fzdraw.model.BrushKind
@@ -19,11 +25,15 @@ import com.fincazerostudio.fzdraw.model.LayerStyle
 import com.fincazerostudio.fzdraw.model.ProjectSummary
 import com.fincazerostudio.fzdraw.model.StudioPreferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,15 +96,53 @@ class ProjectStorage(private val context: Context) {
         summaries.sortedByDescending { it.updatedAt }
     }
 
-    suspend fun saveDocument(doc: CanvasDocument): ProjectSummary = withContext(Dispatchers.IO) {
-        val dir = File(projectsRoot, doc.id).apply { mkdirs() }
-        val now = System.currentTimeMillis()
+    /**
+     * Saves [doc]. Call from the main thread: each layer is copied there, one at a time, and the copy is
+     * written on a background thread, so drawing can continue and only one extra layer is held in memory.
+     * Returns null, leaving the saved manifest alone, if the document was closed or kept changing.
+     */
+    suspend fun saveDocument(doc: CanvasDocument): ProjectSummary? = storageMutex.withLock {
+        repeat(3) {
+            if (doc.isRecycled || doc.layers.isEmpty()) return@withLock null
+            trySaveDocument(doc)?.let { summary -> return@withLock summary }
+        }
+        null
+    }
 
+    private suspend fun trySaveDocument(doc: CanvasDocument): ProjectSummary? {
+        val dir = File(projectsRoot, doc.id)
+        val savedIds = HashSet<String>()
+
+        for (layer in doc.layers.toList()) {
+            if (doc.isRecycled || layer !in doc.layers) return null
+            val id = layer.state.id
+            savedIds.add(id)
+            val pixels = layer.copyBitmap()
+            val mask = if (layer.state.hasMask) layer.copyMaskBitmap() else null
+            withContext(Dispatchers.IO) {
+                try {
+                    dir.mkdirs()
+                    writeAtomically(File(dir, "layer_$id.png")) { compressOrThrow(pixels, Bitmap.CompressFormat.PNG, 100, it) }
+                    if (mask != null) {
+                        writeAtomically(File(dir, "mask_$id.png")) { compressOrThrow(mask, Bitmap.CompressFormat.PNG, 100, it) }
+                    }
+                } finally {
+                    pixels.recycle()
+                    mask?.recycle()
+                }
+            }
+        }
+
+        // If layers were added or removed meanwhile, start over so the manifest always matches the files
+        if (doc.isRecycled || doc.layers.map { it.state.id }.toSet() != savedIds) return null
+
+        val now = System.currentTimeMillis()
         val layersArray = JSONArray()
-        val activeLayerIds = HashSet<String>()
+        val maskIds = HashSet<String>()
         for (layer in doc.layers) {
             val st = layer.state
-            activeLayerIds.add(st.id)
+            val hasMask = st.hasMask && layer.maskBitmap != null
+            if (hasMask) maskIds.add(st.id)
             layersArray.put(
                 JSONObject().apply {
                     put("id", st.id)
@@ -105,52 +153,12 @@ class ProjectStorage(private val context: Context) {
                     put("alphaLock", st.alphaLock)
                     put("clippingMask", st.clippingMask)
                     put("locked", st.locked)
-                    put("hasMask", st.hasMask && layer.maskBitmap != null)
+                    put("hasMask", hasMask)
                     put("maskEnabled", st.maskEnabled)
                     put("style", serializeStyle(st.style))
                 }
             )
-
-            val layerFile = File(dir, "layer_${st.id}.png")
-            val tempFile = File(dir, "layer_${st.id}.png.tmp")
-            FileOutputStream(tempFile).use { out ->
-                layer.bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            tempFile.renameTo(layerFile)
-
-            val maskFile = File(dir, "mask_${st.id}.png")
-            val maskBmp = layer.maskBitmap
-            if (st.hasMask && maskBmp != null && !maskBmp.isRecycled) {
-                val mTmp = File(dir, "mask_${st.id}.png.tmp")
-                FileOutputStream(mTmp).use { out ->
-                    maskBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                }
-                mTmp.renameTo(maskFile)
-            } else if (maskFile.exists()) {
-                maskFile.delete()
-            }
         }
-
-        // Clean up deleted layer files
-        dir.listFiles { f -> (f.name.startsWith("layer_") || f.name.startsWith("mask_")) && f.name.endsWith(".png") }
-            ?.forEach { file ->
-                val lid = file.name.removePrefix("layer_").removePrefix("mask_").removeSuffix(".png")
-                if (lid !in activeLayerIds) file.delete()
-            }
-
-        val thumbFile = File(dir, "thumbnail.jpg")
-        val maxThumbDim = 560f
-        val scale = min(maxThumbDim / doc.width, maxThumbDim / doc.height).coerceAtMost(1f)
-        val tw = max(1, (doc.width * scale).toInt())
-        val th = max(1, (doc.height * scale).toInt())
-        val flattened = doc.exportFlattenedBitmap(includeBackground = true)
-        val thumbBmp = Bitmap.createScaledBitmap(flattened, tw, th, true)
-        flattened.recycle()
-        FileOutputStream(thumbFile).use { out ->
-            thumbBmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
-        }
-        thumbBmp.recycle()
-
         val manifest = JSONObject().apply {
             put("id", doc.id)
             put("title", doc.title)
@@ -161,36 +169,88 @@ class ProjectStorage(private val context: Context) {
             put("updatedAt", now)
             put("layers", layersArray)
         }
-        val manifestTmp = File(dir, "manifest.json.tmp")
-        manifestTmp.writeText(manifest.toString(2))
-        manifestTmp.renameTo(File(dir, "manifest.json"))
-
-        ProjectSummary(
+        val summary = ProjectSummary(
             id = doc.id,
             title = doc.title,
             width = doc.width,
             height = doc.height,
             layerCount = doc.layers.size,
             updatedAt = now,
-            thumbnailPath = thumbFile.absolutePath,
+            thumbnailPath = File(dir, "thumbnail.jpg").absolutePath,
             backgroundColor = doc.backgroundColor
         )
+        val thumbnail = renderThumbnail(doc)
+
+        withContext(Dispatchers.IO) {
+            try {
+                writeAtomically(File(dir, "thumbnail.jpg")) { compressOrThrow(thumbnail, Bitmap.CompressFormat.JPEG, 88, it) }
+            } finally {
+                thumbnail.recycle()
+            }
+            writeAtomically(File(dir, "manifest.json")) { it.write(manifest.toString(2).toByteArray()) }
+
+            // Only after the new manifest is safely on disk: remove files it no longer mentions
+            dir.listFiles()?.forEach { file ->
+                val name = file.name
+                val stale = name.endsWith(".png") && when {
+                    name.startsWith("layer_") -> name.removePrefix("layer_").removeSuffix(".png") !in savedIds
+                    name.startsWith("mask_") -> name.removePrefix("mask_").removeSuffix(".png") !in maskIds
+                    else -> false
+                }
+                if (stale) file.delete()
+            }
+        }
+        return summary
     }
 
-    suspend fun loadDocument(projectId: String): CanvasDocument? = withContext(Dispatchers.IO) {
+    private fun renderThumbnail(doc: CanvasDocument): Bitmap {
+        val maxThumbDim = 560f
+        val scale = min(maxThumbDim / doc.width, maxThumbDim / doc.height).coerceAtMost(1f)
+        val tw = max(1, (doc.width * scale).toInt())
+        val th = max(1, (doc.height * scale).toInt())
+        val thumb = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(thumb)
+        canvas.drawColor(doc.backgroundColor or 0xFF000000.toInt())
+        canvas.drawBitmap(doc.compositeBitmap, null, Rect(0, 0, tw, th), Paint(Paint.FILTER_BITMAP_FLAG))
+        return thumb
+    }
+
+    private fun compressOrThrow(bitmap: Bitmap, format: Bitmap.CompressFormat, quality: Int, out: OutputStream) {
+        if (!bitmap.compress(format, quality, out)) throw IOException("Could not write image (is storage full?)")
+    }
+
+    /** Writes to a temporary file first, so a crash or full disk can never leave a half-written original. */
+    private fun writeAtomically(target: File, write: (OutputStream) -> Unit) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                write(out)
+                out.flush()
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(target)) throw IOException("Could not replace ${target.name}")
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    suspend fun loadDocument(projectId: String): CanvasDocument? = storageMutex.withLock { readDocument(projectId) }
+
+    private suspend fun readDocument(projectId: String): CanvasDocument? = withContext(Dispatchers.IO) {
         val dir = File(projectsRoot, projectId)
         val manifestFile = File(dir, "manifest.json")
         if (!manifestFile.exists()) return@withContext null
 
         val json = JSONObject(manifestFile.readText())
-        val width = json.optInt("width", 2560).coerceIn(256, 4096)
-        val height = json.optInt("height", 1600).coerceIn(256, 4096)
+        val width = json.optInt("width", 2560).coerceIn(1, 4096)
+        val height = json.optInt("height", 1600).coerceIn(1, 4096)
         val title = json.optString("title", "Untitled Artwork")
         val bgColor = json.optInt("backgroundColor", Color.WHITE)
         val bgVisible = json.optBoolean("backgroundVisible", true)
 
         val layersJson = json.optJSONArray("layers") ?: JSONArray()
         val loadedLayers = mutableListOf<DrawingLayer>()
+        val damaged = mutableListOf<String>()
         val opts = BitmapFactory.Options().apply {
             inMutable = true
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -201,13 +261,20 @@ class ProjectStorage(private val context: Context) {
             val hasMask = lObj.optBoolean("hasMask", false)
             val id = lObj.optString("id", UUID.randomUUID().toString())
             val maskFile = File(dir, "mask_$id.png")
-            val decodedMask = if (hasMask && maskFile.exists()) {
-                decodeFittedBitmap(maskFile.absolutePath, width, height, opts)
-            } else null
+            val layerName = lObj.optString("name", "Layer ${i + 1}")
+            val decodedMask = if (hasMask) decodeFittedBitmap(maskFile, width, height, opts) else null
+            val layerFile = File(dir, "layer_$id.png")
+            val decodedLayer = decodeFittedBitmap(layerFile, width, height, opts)
+            if (decodedLayer == null || (hasMask && decodedMask == null)) {
+                damaged.add(layerName)
+                // Keep the unreadable file aside so the next save can't overwrite it
+                if (decodedLayer == null) keepDamagedCopy(layerFile)
+                if (hasMask && decodedMask == null) keepDamagedCopy(maskFile)
+            }
 
             val state = LayerState(
                 id = id,
-                name = lObj.optString("name", "Layer ${i + 1}"),
+                name = layerName,
                 visible = lObj.optBoolean("visible", true),
                 opacity = lObj.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
                 blendMode = LayerBlendMode.fromName(lObj.optString("blendMode", "NORMAL")),
@@ -219,12 +286,7 @@ class ProjectStorage(private val context: Context) {
                 editingMask = false,
                 style = parseStyle(lObj.optJSONObject("style"))
             )
-            val layerFile = File(dir, "layer_$id.png")
-            val bmp = if (layerFile.exists()) {
-                decodeFittedBitmap(layerFile.absolutePath, width, height, opts)
-            } else {
-                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            }
+            val bmp = decodedLayer ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             loadedLayers.add(DrawingLayer(state, bmp, decodedMask))
         }
 
@@ -236,7 +298,7 @@ class ProjectStorage(private val context: Context) {
             backgroundColor = bgColor,
             backgroundVisible = bgVisible,
             initialLayers = loadedLayers.ifEmpty { null }
-        )
+        ).apply { damagedLayerNames = damaged }
     }
 
     suspend fun decodeBitmapFromUri(uri: Uri, maxDim: Int = 3072): Bitmap? = withContext(Dispatchers.IO) {
@@ -254,12 +316,40 @@ class ProjectStorage(private val context: Context) {
                 inMutable = true
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            context.contentResolver.openInputStream(uri)?.use {
+            val decoded = context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, decodeOpts)
-            }
+            } ?: return@withContext null
+            applyPhotoOrientation(decoded, uri)
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Cameras often store photos sideways plus a "turn me" note (EXIF). This follows that note. */
+    private fun applyPhotoOrientation(bitmap: Bitmap, uri: Uri): Bitmap {
+        val orientation = try {
+            context.contentResolver.openInputStream(uri)?.use {
+                ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            }
+        } catch (_: IOException) {
+            null // Not every image type carries EXIF data
+        }
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.setRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.setRotate(270f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(270f)
+            else -> return bitmap
+        }
+        val turned = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
+        if (turned === bitmap) return bitmap
+        bitmap.recycle()
+        if (turned.isMutable) return turned
+        return turned.copy(Bitmap.Config.ARGB_8888, true).also { turned.recycle() }
     }
 
     suspend fun importPsdFromUri(uri: Uri, title: String = "Imported PSD"): Result<CanvasDocument> =
@@ -270,10 +360,14 @@ class ProjectStorage(private val context: Context) {
                 stream.use { Result.success(PsdCodec.readPsd(it, fallbackTitle = title)) }
             } catch (e: Exception) {
                 Result.failure(e)
+            } catch (e: OutOfMemoryError) {
+                Result.failure(IOException("not enough memory for this file", e))
             }
         }
 
-    suspend fun duplicateProject(projectId: String): ProjectSummary? = withContext(Dispatchers.IO) {
+    suspend fun duplicateProject(projectId: String): ProjectSummary? = storageMutex.withLock { duplicateProjectFiles(projectId) }
+
+    private suspend fun duplicateProjectFiles(projectId: String): ProjectSummary? = withContext(Dispatchers.IO) {
         val srcDir = File(projectsRoot, projectId)
         val manifestFile = File(srcDir, "manifest.json")
         if (!manifestFile.exists()) return@withContext null
@@ -303,16 +397,20 @@ class ProjectStorage(private val context: Context) {
         )
     }
 
-    suspend fun renameProject(projectId: String, newTitle: String) = withContext(Dispatchers.IO) {
+    suspend fun renameProject(projectId: String, newTitle: String) = storageMutex.withLock { renameProjectFiles(projectId, newTitle) }
+
+    private suspend fun renameProjectFiles(projectId: String, newTitle: String) = withContext(Dispatchers.IO) {
         val manifestFile = File(File(projectsRoot, projectId), "manifest.json")
         if (!manifestFile.exists()) return@withContext
         val json = JSONObject(manifestFile.readText())
         json.put("title", newTitle.trim().ifEmpty { "Untitled Artwork" })
         json.put("updatedAt", System.currentTimeMillis())
-        manifestFile.writeText(json.toString(2))
+        writeAtomically(manifestFile) { it.write(json.toString(2).toByteArray()) }
     }
 
-    suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
+    suspend fun deleteProject(projectId: String) = storageMutex.withLock { deleteProjectFiles(projectId) }
+
+    private suspend fun deleteProjectFiles(projectId: String) = withContext(Dispatchers.IO) {
         File(projectsRoot, projectId).deleteRecursively()
     }
 
@@ -327,36 +425,55 @@ class ProjectStorage(private val context: Context) {
 
             val includeBg = if (format == ExportImageFormat.PNG_TRANSPARENT) false else doc.backgroundVisible
             val exportBmp = doc.exportFlattenedBitmap(includeBackground = includeBg)
-
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, format.mime)
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/FZ Draw")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return@withContext Result.failure(IllegalStateException("Unable to create MediaStore entry"))
-
-            resolver.openOutputStream(uri)?.use { out ->
-                @Suppress("DEPRECATION")
-                val compressFmt = when (format) {
-                    ExportImageFormat.PNG, ExportImageFormat.PNG_TRANSPARENT -> Bitmap.CompressFormat.PNG
-                    ExportImageFormat.JPG -> Bitmap.CompressFormat.JPEG
-                    ExportImageFormat.WEBP -> Bitmap.CompressFormat.WEBP_LOSSY
+            val compressFmt = when (format) {
+                ExportImageFormat.PNG, ExportImageFormat.PNG_TRANSPARENT -> Bitmap.CompressFormat.PNG
+                ExportImageFormat.JPG -> Bitmap.CompressFormat.JPEG
+                ExportImageFormat.WEBP -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
                 }
-                val quality = if (format == ExportImageFormat.PNG || format == ExportImageFormat.PNG_TRANSPARENT) 100 else 94
-                exportBmp.compress(compressFmt, quality, out)
             }
-            exportBmp.recycle()
-
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            val quality = if (compressFmt == Bitmap.CompressFormat.PNG) 100 else 94
+            try {
+                writeToMediaStore(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, displayName, format.mime,
+                    "${Environment.DIRECTORY_PICTURES}/FZ Draw"
+                ) { compressOrThrow(exportBmp, compressFmt, quality, it) }
+            } finally {
+                exportBmp.recycle()
+            }
             Result.success(displayName)
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    /** Creates a shared file, and removes it again if writing fails so no broken file is left behind. */
+    private fun writeToMediaStore(
+        collection: Uri,
+        displayName: String,
+        mime: String,
+        relativePath: String,
+        write: (OutputStream) -> Unit
+    ) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(collection, values) ?: throw IOException("Unable to create $displayName")
+        var finished = false
+        try {
+            val stream = resolver.openOutputStream(uri) ?: throw IOException("Unable to open $displayName")
+            stream.use(write)
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            finished = true
+        } finally {
+            if (!finished) resolver.delete(uri, null, null)
         }
     }
 
@@ -366,24 +483,10 @@ class ProjectStorage(private val context: Context) {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val displayName = "${safeTitle}_$stamp.psd"
 
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, "image/vnd.adobe.photoshop")
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/FZ Draw")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return@withContext Result.failure(IllegalStateException("Unable to create PSD file in Downloads"))
-
-            resolver.openOutputStream(uri)?.use { out ->
-                PsdCodec.writePsd(doc, out)
-            }
-
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            writeToMediaStore(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, displayName, "image/vnd.adobe.photoshop",
+                "${Environment.DIRECTORY_DOWNLOADS}/FZ Draw"
+            ) { PsdCodec.writePsd(doc, it) }
             Result.success(displayName)
         } catch (e: Exception) {
             Result.failure(e)
@@ -423,7 +526,7 @@ class ProjectStorage(private val context: Context) {
                 put("guideOpacity", prefs.guideOpacity.toDouble())
                 put("colorDropThreshold", prefs.colorDropThreshold.toDouble())
             }
-            prefsFile.writeText(j.toString(2))
+            writeAtomically(prefsFile) { it.write(j.toString(2).toByteArray()) }
         } catch (_: Exception) {
         }
     }
@@ -464,7 +567,7 @@ class ProjectStorage(private val context: Context) {
                     put("colors", colorsArr)
                 })
             }
-            palettesFile.writeText(arr.toString(2))
+            writeAtomically(palettesFile) { it.write(arr.toString(2).toByteArray()) }
         } catch (_: Exception) {
         }
     }
@@ -625,15 +728,20 @@ class ProjectStorage(private val context: Context) {
                     if (b.customTipPath != null) put("customTipPath", b.customTipPath)
                 })
             }
-            customBrushesFile.writeText(arr.toString(2))
+            writeAtomically(customBrushesFile) { it.write(arr.toString(2).toByteArray()) }
         } catch (_: Exception) {
         }
     }
 
-    private fun decodeFittedBitmap(path: String, w: Int, h: Int, opts: BitmapFactory.Options): Bitmap {
-        val decoded = BitmapFactory.decodeFile(path, opts)
+    private fun keepDamagedCopy(file: File) {
+        if (!file.exists()) return
+        file.copyTo(File(file.parentFile, "damaged_${System.currentTimeMillis()}_${file.name}"), overwrite = true)
+    }
+
+    /** Returns null if the file is missing or can't be read as an image. */
+    private fun decodeFittedBitmap(file: File, w: Int, h: Int, opts: BitmapFactory.Options): Bitmap? {
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
         return when {
-            decoded == null -> Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             decoded.width != w || decoded.height != h -> {
                 val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
                 decoded.recycle()
@@ -691,5 +799,10 @@ class ProjectStorage(private val context: Context) {
             colorOverlayColor = j.optInt("colorOverlayColor", 0xFF2680EB.toInt()),
             colorOverlayOpacity = j.optDouble("colorOverlayOpacity", 0.65).toFloat()
         )
+    }
+
+    private companion object {
+        // One save, load, rename or delete at a time, so they can never overwrite each other's files
+        val storageMutex = Mutex()
     }
 }

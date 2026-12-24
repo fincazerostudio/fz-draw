@@ -1,6 +1,7 @@
 package com.fincazerostudio.fzdraw
 
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -13,10 +14,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.lifecycleScope
 import com.fincazerostudio.fzdraw.ui.gallery.GalleryScreen
 import com.fincazerostudio.fzdraw.ui.studio.ActivePopover
 import com.fincazerostudio.fzdraw.ui.studio.AppScreen
@@ -24,7 +25,6 @@ import com.fincazerostudio.fzdraw.ui.studio.StudioScreen
 import com.fincazerostudio.fzdraw.ui.studio.StudioViewModel
 import com.fincazerostudio.fzdraw.ui.theme.FzColors
 import com.fincazerostudio.fzdraw.ui.theme.FzDrawTheme
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -44,9 +44,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        lifecycleScope.launch {
-            viewModel.saveCurrentDocumentNow()
+        viewModel.saveInBackground()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // 15 = TRIM_MEMORY_RUNNING_CRITICAL, 40 and up = in the background
+        if (level == 15 || level >= TRIM_MEMORY_BACKGROUND) viewModel.onLowMemory()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (event.repeatCount == 0 && !event.isAltPressed &&
+            viewModel.handleShortcut(keyCode, event.isCtrlPressed || event.isMetaPressed, event.isShiftPressed)
+        ) {
+            return true
         }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun configureImmersiveCanvasMode() {
@@ -61,7 +74,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun FzDrawApp(viewModel: StudioViewModel) {
     BackHandler(enabled = viewModel.currentScreen == AppScreen.STUDIO) {
-        if (viewModel.activePopover != ActivePopover.NONE) {
+        if (viewModel.isLoadingDocument) {
+            // Wait for the current save, open or export to finish
+        } else if (viewModel.activePopover != ActivePopover.NONE) {
             viewModel.dismissPopover()
         } else {
             viewModel.returnToGallery()
@@ -82,7 +97,13 @@ private fun FzDrawApp(viewModel: StudioViewModel) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(FzColors.CanvasBackdrop.copy(alpha = 0.72f)),
+                    .background(FzColors.CanvasBackdrop.copy(alpha = 0.72f))
+                    .pointerInput(Unit) {
+                        // Swallow touches so nothing underneath can be edited while busy
+                        awaitPointerEventScope {
+                            while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 CircularProgressIndicator(color = FzColors.AccentSky)

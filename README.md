@@ -40,3 +40,29 @@ A **100% offline, zero-ads, zero-tracking, zero-paywall** Adobe Photoshop & Phot
 
 1. Download **`FZ-Draw-v4.0.0.apk`** from the **Releases** tab (or [`dist/FZ-Draw-v4.0.0.apk`](dist/FZ-Draw-v4.0.0.apk)).
 2. Tap the APK in your tablet's **Files** app and tap **Install** (enable *Install unknown apps* once if prompted).
+
+## Keyboard Shortcuts
+
+`X` swap colors · `D` black/white · `Q` Quick Mask · `F5` Brush panel · tool letters shown above (press again to cycle) · `Ctrl+Z` Undo · `Ctrl+Shift+Z` Redo · `Ctrl+A` Select All · `Ctrl+D` Deselect · `Ctrl+J` Duplicate to layer
+
+## App Signing Key: Back It Up
+
+Android only installs an update if it is signed with the **same key** as the version already installed. Lose the key and the only way forward is uninstalling, **which deletes the artwork saved inside the app**.
+
+By default, builds use the debug key of the computer that made them:
+
+- Windows: `%USERPROFILE%\.android\debug.keystore`
+- Mac / Linux: `~/.android/debug.keystore`
+
+Copy that file somewhere safe and private, such as a USB stick. Never commit it to GitHub: anyone holding it can sign an app your tablet would accept as an update.
+
+To sign with a specific key file, create `keystore.properties` in the project folder (git ignores it). For a copied debug key:
+
+```properties
+storeFile=C:/path/to/debug.keystore
+storePassword=android
+keyAlias=androiddebugkey
+keyPassword=android
+```
+
+Before switching to a *different* key, export every artwork as `.PSD` first, because the old app has to be uninstalled.

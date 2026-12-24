@@ -19,7 +19,8 @@ object FloodFillEngine {
         startY: Int,
         fillColor: Int,
         tolerance: Float = 0.16f,
-        alphaLock: Boolean = false
+        alphaLock: Boolean = false,
+        erase: Boolean = false
     ): Rect? {
         val width = bitmap.width
         val height = bitmap.height
@@ -39,7 +40,9 @@ object FloodFillEngine {
         val opaqueFill = (0xFF000000.toInt()) or (fillColor and 0x00FFFFFF)
         val maxDiff = (tolerance.coerceIn(0f, 0.85f) * 255f).toInt()
 
-        if (targetAlpha == 255 &&
+        // Erasing pixels that are already fully transparent changes nothing
+        if (erase && targetAlpha == 0) return null
+        if (!erase && targetAlpha == 255 &&
             abs(targetR - Color.red(opaqueFill)) <= 1 &&
             abs(targetG - Color.green(opaqueFill)) <= 1 &&
             abs(targetB - Color.blue(opaqueFill)) <= 1
@@ -108,7 +111,9 @@ object FloodFillEngine {
             for (x in left..right) {
                 val idx = rowOffset + x
                 visited[idx] = true
-                pixels[idx] = if (alphaLock) {
+                pixels[idx] = if (erase) {
+                    Color.TRANSPARENT
+                } else if (alphaLock) {
                     (Color.alpha(pixels[idx]) shl 24) or (opaqueFill and 0x00FFFFFF)
                 } else {
                     opaqueFill

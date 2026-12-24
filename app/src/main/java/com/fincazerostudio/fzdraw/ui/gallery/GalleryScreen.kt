@@ -76,6 +76,7 @@ fun GalleryScreen(viewModel: StudioViewModel) {
     var showNewCanvasDialog by remember { mutableStateOf(false) }
     var renamingProject by remember { mutableStateOf<ProjectSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var deletingProject by remember { mutableStateOf<ProjectSummary?>(null) }
 
     val openPhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.openPhotoAsNewDocument(uri)
@@ -275,7 +276,7 @@ fun GalleryScreen(viewModel: StudioViewModel) {
                             renameText = project.title
                         },
                         onDuplicate = { viewModel.duplicateProject(project.id) },
-                        onDelete = { viewModel.deleteProject(project.id) }
+                        onDelete = { deletingProject = project }
                     )
                 }
             }
@@ -289,6 +290,25 @@ fun GalleryScreen(viewModel: StudioViewModel) {
             onCreate = { title, w, h, bg ->
                 showNewCanvasDialog = false
                 viewModel.createNewProject(title, w, h, bg)
+            }
+        )
+    }
+
+    val projectToDelete = deletingProject
+    if (projectToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { deletingProject = null },
+            containerColor = FzColors.PanelSurfaceElevated,
+            title = { Text("Delete \"${projectToDelete.title}\"?", color = FzColors.TextPrimary) },
+            text = { Text("This permanently erases the artwork. It can't be undone.", color = FzColors.TextSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteProject(projectToDelete.id)
+                    deletingProject = null
+                }) { Text("Delete", color = FzColors.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingProject = null }) { Text("Cancel", color = FzColors.TextSecondary) }
             }
         )
     }

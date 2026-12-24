@@ -165,6 +165,8 @@ class DrawingCanvasView @JvmOverloads constructor(
     var isTransformPending: Boolean = false
         private set
     private var transformFloatingBmp: Bitmap? = null
+    private var transformLayerId: String? = null
+    private var pendingTapTool: DrawingTool? = null
     private var transformBaseRect = RectF()
     private var transformTx = 0f
     private var transformTy = 0f
@@ -527,6 +529,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             transformBaseRect = computeContentBounds(layer.bitmap) ?: RectF(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
         }
         transformFloatingBmp = extracted
+        transformLayerId = layer.state.id
         transformTx = 0f; transformTy = 0f; transformScale = 1f; transformRotDeg = 0f
         isTransformPending = true
         onTransformStateChanged?.invoke(true)
@@ -549,7 +552,8 @@ class DrawingCanvasView @JvmOverloads constructor(
         val doc = document
         if (doc != null) {
             val m = buildCurrentTransformMatrix()
-            doc.applyLayerTransform(m, selectionManager.selectionPath)
+            // Apply to the layer the transform started on, even if another one was tapped since
+            doc.applyLayerTransform(m, selectionManager.selectionPath, transformLayerId ?: doc.activeLayer.state.id)
             selectionManager.selectionPath?.transform(m)
             onDocumentMutated?.invoke()
             onSelectionChanged?.invoke()
@@ -624,8 +628,60 @@ class DrawingCanvasView @JvmOverloads constructor(
         return super.onHoverEvent(event)
     }
 
+    private fun performTapTool(doc: CanvasDocument, tool: DrawingTool, screenX: Float, screenY: Float) {
+        val (cx, cy) = screenToCanvas(screenX, screenY)
+        when (tool) {
+            DrawingTool.TEXT -> {
+                if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
+                    onTextPlacementRequested?.invoke(cx, cy)
+                }
+            }
+            DrawingTool.FILL_BUCKET -> {
+                if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
+                    if (doc.floodFillActiveLayer(
+                            cx.roundToInt(), cy.roundToInt(),
+                            activeColor, preferences.colorDropThreshold,
+                            selectionManager.selectionPath
+                        )
+                    ) {
+                        onDocumentMutated?.invoke()
+                        onHudMessage?.invoke("Paint Bucket Fill")
+                        invalidate()
+                    }
+                }
+            }
+            DrawingTool.MAGIC_ERASER -> {
+                if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
+                    if (doc.magicEraseAt(
+                            cx.roundToInt(), cy.roundToInt(),
+                            preferences.colorDropThreshold,
+                            selectionManager.selectionPath
+                        )
+                    ) {
+                        onDocumentMutated?.invoke()
+                        onHudMessage?.invoke("Magic Erased Region")
+                        invalidate()
+                    }
+                }
+            }
+            DrawingTool.MAGIC_WAND -> {
+                if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
+                    val ok = selectionManager.applyMagicWand(
+                        doc.activeLayer.bitmap, cx.roundToInt(), cy.roundToInt(),
+                        preferences.colorDropThreshold, selectionCombineMode
+                    )
+                    ensureAntsTicker()
+                    onSelectionChanged?.invoke()
+                    onHudMessage?.invoke(if (ok) "Magic Wand Selected" else "No matching pixels")
+                    invalidate()
+                }
+            }
+            else -> Unit
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val doc = document ?: return false
+        val doc = document?.takeUnless { it.isRecycled } ?: return false
         val action = event.actionMasked
         val actionIndex = event.actionIndex
         val pointerId = event.getPointerId(actionIndex)
@@ -640,6 +696,7 @@ class DrawingCanvasView @JvmOverloads constructor(
                 gestureMovedTooFar = false
                 gestureDownCoords.clear()
                 gestureDownCoords[pointerId] = event.x to event.y
+                pendingTapTool = null
 
                 val (cx, cy) = screenToCanvas(event.x, event.y)
 
@@ -670,53 +727,9 @@ class DrawingCanvasView @JvmOverloads constructor(
                         zoomScrubbed = false
                         return true
                     }
-                    DrawingTool.TEXT -> {
-                        if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
-                            onTextPlacementRequested?.invoke(cx, cy)
-                        }
-                        return true
-                    }
-                    DrawingTool.FILL_BUCKET -> {
-                        if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
-                            if (doc.floodFillActiveLayer(
-                                    cx.roundToInt(), cy.roundToInt(),
-                                    activeColor, preferences.colorDropThreshold,
-                                    selectionManager.selectionPath
-                                )
-                            ) {
-                                onDocumentMutated?.invoke()
-                                onHudMessage?.invoke("Paint Bucket Fill")
-                                invalidate()
-                            }
-                        }
-                        return true
-                    }
-                    DrawingTool.MAGIC_ERASER -> {
-                        if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
-                            if (doc.magicEraseAt(
-                                    cx.roundToInt(), cy.roundToInt(),
-                                    preferences.colorDropThreshold,
-                                    selectionManager.selectionPath
-                                )
-                            ) {
-                                onDocumentMutated?.invoke()
-                                onHudMessage?.invoke("Magic Erased Region")
-                                invalidate()
-                            }
-                        }
-                        return true
-                    }
-                    DrawingTool.MAGIC_WAND -> {
-                        if (cx in 0f..doc.width.toFloat() && cy in 0f..doc.height.toFloat()) {
-                            val ok = selectionManager.applyMagicWand(
-                                doc.activeLayer.bitmap, cx.roundToInt(), cy.roundToInt(),
-                                preferences.colorDropThreshold, selectionCombineMode
-                            )
-                            ensureAntsTicker()
-                            onSelectionChanged?.invoke()
-                            onHudMessage?.invoke(if (ok) "Magic Wand Selected" else "No matching pixels")
-                            invalidate()
-                        }
+                    DrawingTool.TEXT, DrawingTool.FILL_BUCKET, DrawingTool.MAGIC_ERASER, DrawingTool.MAGIC_WAND -> {
+                        // Runs when the finger lifts, so the first finger of a pinch doesn't trigger it
+                        pendingTapTool = activeTool
                         return true
                     }
                     DrawingTool.POLY_LASSO -> {
@@ -801,6 +814,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                pendingTapTool = null
                 mainHandler.removeCallbacks(longPressEyedropperRunnable)
                 mainHandler.removeCallbacks(quickShapeRunnable)
                 gestureMaxPointers = max(gestureMaxPointers, event.pointerCount)
@@ -961,6 +975,13 @@ class DrawingCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_UP -> {
+                val tapTool = pendingTapTool
+                pendingTapTool = null
+                if (tapTool != null && tapTool == activeTool) {
+                    val start = gestureDownCoords[pointerId]
+                    if (!gestureMovedTooFar && start != null) performTapTool(doc, tapTool, start.first, start.second)
+                    return true
+                }
                 mainHandler.removeCallbacks(longPressEyedropperRunnable)
                 mainHandler.removeCallbacks(quickShapeRunnable)
 
@@ -1017,6 +1038,7 @@ class DrawingCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                pendingTapTool = null
                 mainHandler.removeCallbacks(longPressEyedropperRunnable)
                 mainHandler.removeCallbacks(quickShapeRunnable)
                 if (isDrawingStroke) abortCurrentStroke(doc)
@@ -1391,7 +1413,7 @@ class DrawingCanvasView @JvmOverloads constructor(
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), workspaceBgPaint)
 
         val doc = document
-        if (doc == null) {
+        if (doc == null || doc.isRecycled) {
             canvas.restoreToCount(rootSave)
             return
         }
